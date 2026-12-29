@@ -1,1 +1,278 @@
-//! Library scanning, caching, and metadata extraction (Stage 3).
+//! Recursive library scanning, metadata extraction, and JSON index caching.
+
+pub mod metadata;
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use walkdir::WalkDir;
+
+pub use metadata::{Track, extract_metadata, file_stat};
+
+const CACHE_VERSION: u32 = 1;
+
+const AUDIO_EXTENSIONS: &[&str] = &[
+    "mp3", "flac", "ogg", "oga", "opus", "m4a", "m4b", "aac", "wav", "aiff", "aif", "wma", "wv",
+    "ape", "mpc", "mp4", "mka", "webm", "alac", "ac3", "dts", "dsf", "dff", "spx", "tta", "amr",
+    "caf", "au", "snd", "mod", "xm", "s3m", "it",
+];
+
+/// Returns `true` if `path` has a recognized audio file extension (case-insensitive).
+pub fn is_audio_file(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    AUDIO_EXTENSIONS
+        .iter()
+        .any(|known| ext.eq_ignore_ascii_case(known))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LibraryCache {
+    version: u32,
+    entries: HashMap<PathBuf, Track>,
+}
+
+impl Default for LibraryCache {
+    fn default() -> Self {
+        Self {
+            version: CACHE_VERSION,
+            entries: HashMap::new(),
+        }
+    }
+}
+
+impl LibraryCache {
+    fn load(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let Ok(cache) = serde_json::from_str::<Self>(&raw) else {
+            return Self::default();
+        };
+        if cache.version != CACHE_VERSION {
+            return Self::default();
+        }
+        cache
+    }
+
+    fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create cache directory '{}'", parent.display())
+            })?;
+        }
+        let json =
+            serde_json::to_string(self).context("failed to serialize library index cache")?;
+        let tmp_path = path.with_extension("json.tmp");
+        fs::write(&tmp_path, json).with_context(|| {
+            format!("failed to write temporary cache '{}'", tmp_path.display())
+        })?;
+        fs::rename(&tmp_path, path)
+            .with_context(|| format!("failed to finalize cache '{}'", path.display()))?;
+        Ok(())
+    }
+}
+
+/// Indexed collection of local audio tracks.
+#[derive(Debug, Clone, Default)]
+pub struct Library {
+    tracks: Vec<Track>,
+    by_path: HashMap<PathBuf, usize>,
+}
+
+impl Library {
+    /// Scans the provided files and directories recursively, using the JSON cache for unchanged files.
+    pub fn scan_paths(roots: &[PathBuf], cache_path: &Path, cover_dir: &Path) -> Result<Self> {
+        for root in roots {
+            if !root.exists() {
+                bail!("path does not exist: {}", root.display());
+            }
+        }
+
+        let mut cache = LibraryCache::load(cache_path);
+        let mut cache_dirty = false;
+        let mut seen = HashSet::new();
+        let mut tracks = Vec::new();
+
+        for root in roots {
+            if root.is_file() {
+                let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+                if seen.insert(canonical.clone()) {
+                    let (track, updated) =
+                        load_or_extract(&canonical, &mut cache, cover_dir);
+                    if updated {
+                        cache_dirty = true;
+                    }
+                    tracks.push(track);
+                }
+            } else if root.is_dir() {
+                for entry in WalkDir::new(root).follow_links(true).into_iter().flatten() {
+                    let path = entry.path();
+                    if !path.is_file() || !is_audio_file(path) {
+                        continue;
+                    }
+                    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+                    if seen.insert(canonical.clone()) {
+                        let (track, updated) =
+                            load_or_extract(&canonical, &mut cache, cover_dir);
+                        if updated {
+                            cache_dirty = true;
+                        }
+                        tracks.push(track);
+                    }
+                }
+            }
+        }
+
+        sort_tracks(&mut tracks);
+
+        if cache_dirty {
+            let _ = cache.save(cache_path);
+        }
+
+        let mut by_path = HashMap::with_capacity(tracks.len());
+        for (idx, track) in tracks.iter().enumerate() {
+            by_path.insert(track.path.clone(), idx);
+        }
+
+        Ok(Self { tracks, by_path })
+    }
+
+    pub fn tracks(&self) -> &[Track] {
+        &self.tracks
+    }
+
+    pub fn len(&self) -> usize {
+        self.tracks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tracks.is_empty()
+    }
+
+    pub fn get_by_path(&self, path: &Path) -> Option<&Track> {
+        self.by_path
+            .get(path)
+            .and_then(|&idx| self.tracks.get(idx))
+    }
+
+    pub fn paths(&self) -> Vec<PathBuf> {
+        self.tracks.iter().map(|t| t.path.clone()).collect()
+    }
+
+    pub fn add_track(&mut self, track: Track) {
+        if let Some(&idx) = self.by_path.get(&track.path) {
+            if let Some(slot) = self.tracks.get_mut(idx) {
+                *slot = track;
+            }
+            return;
+        }
+        let idx = self.tracks.len();
+        self.by_path.insert(track.path.clone(), idx);
+        self.tracks.push(track);
+    }
+}
+
+fn load_or_extract(path: &Path, cache: &mut LibraryCache, cover_dir: &Path) -> (Track, bool) {
+    let (mtime_secs, file_size) = file_stat(path);
+    if let Some(cached) = cache.entries.get(path) {
+        let cover_ok = cached
+            .cover_art_path
+            .as_deref()
+            .map(Path::is_file)
+            .unwrap_or(true);
+        if cached.mtime_secs == mtime_secs && cached.file_size == file_size && cover_ok {
+            return (cached.clone(), false);
+        }
+    }
+
+    let track = extract_metadata(path, cover_dir);
+    cache.entries.insert(path.to_path_buf(), track.clone());
+    (track, true)
+}
+
+fn sort_tracks(tracks: &mut [Track]) {
+    tracks.sort_by(|a, b| {
+        let artist_a = a
+            .album_artist
+            .as_deref()
+            .or(a.artist.as_deref())
+            .unwrap_or("")
+            .to_lowercase();
+        let artist_b = b
+            .album_artist
+            .as_deref()
+            .or(b.artist.as_deref())
+            .unwrap_or("")
+            .to_lowercase();
+        let album_a = a.album.as_deref().unwrap_or("").to_lowercase();
+        let album_b = b.album.as_deref().unwrap_or("").to_lowercase();
+        let title_a = a.title.to_lowercase();
+        let title_b = b.title.to_lowercase();
+
+        artist_a
+            .cmp(&artist_b)
+            .then_with(|| album_a.cmp(&album_b))
+            .then_with(|| a.track_number.cmp(&b.track_number))
+            .then_with(|| title_a.cmp(&title_b))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_tmp_dir(prefix: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("{prefix}_{nanos}"))
+    }
+
+    #[test]
+    fn recognizes_audio_extensions_case_insensitively() {
+        assert!(is_audio_file(Path::new("song.mp3")));
+        assert!(is_audio_file(Path::new("song.FLAC")));
+        assert!(is_audio_file(Path::new("track.Opus")));
+        assert!(is_audio_file(Path::new("audio.m4a")));
+        assert!(!is_audio_file(Path::new("notes.txt")));
+        assert!(!is_audio_file(Path::new("cover.jpg")));
+        assert!(!is_audio_file(Path::new("README")));
+    }
+
+    #[test]
+    fn scan_paths_discovers_recursively_and_writes_cache() -> Result<()> {
+        let dir = unique_tmp_dir("reverie_lib_test");
+        let nested = dir.join("album");
+        fs::create_dir_all(&nested)?;
+
+        let audio1 = dir.join("alpha.wav");
+        let audio2 = nested.join("beta.flac");
+        let ignored = nested.join("cover.png");
+        fs::write(&audio1, b"not-really-wav")?;
+        fs::write(&audio2, b"not-really-flac")?;
+        fs::write(&ignored, b"png")?;
+
+        let cache_path = dir.join("cache").join("library_index.json");
+        let cover_dir = dir.join("cache").join("covers");
+
+        let lib = Library::scan_paths(&[dir.clone()], &cache_path, &cover_dir)?;
+        assert_eq!(lib.len(), 2);
+        assert!(cache_path.is_file());
+
+        // Second scan should succeed and reuse the cache cleanly.
+        let lib2 = Library::scan_paths(&[dir.clone()], &cache_path, &cover_dir)?;
+        assert_eq!(lib2.len(), 2);
+        assert_eq!(lib.paths(), lib2.paths());
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+}

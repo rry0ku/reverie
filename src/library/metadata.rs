@@ -1,0 +1,257 @@
+//! Audio metadata and embedded cover art extraction powered by lofty.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use lofty::picture::{MimeType, PictureType};
+use lofty::prelude::{Accessor, AudioFile, TaggedFileExt};
+use lofty::tag::ItemKey;
+use serde::{Deserialize, Serialize};
+
+/// Metadata for a single local audio track.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Track {
+    pub path: PathBuf,
+    pub title: String,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub album_artist: Option<String>,
+    pub genre: Option<String>,
+    pub track_number: Option<u32>,
+    pub duration_ms: u64,
+    pub mtime_secs: u64,
+    pub file_size: u64,
+    pub cover_art_path: Option<PathBuf>,
+}
+
+impl Track {
+    pub fn display_title(&self) -> &str {
+        &self.title
+    }
+
+    #[allow(dead_code)]
+    pub fn display_artist(&self) -> &str {
+        self.artist.as_deref().unwrap_or("Unknown Artist")
+    }
+
+    pub fn duration_secs(&self) -> f64 {
+        self.duration_ms as f64 / 1000.0
+    }
+
+    pub fn file_url(&self) -> String {
+        path_to_file_url(&self.path)
+    }
+
+    pub fn cover_art_url(&self) -> Option<String> {
+        self.cover_art_path.as_deref().map(path_to_file_url)
+    }
+
+    pub fn format_label(&self) -> String {
+        match &self.artist {
+            Some(artist) if !artist.is_empty() => format!("{artist} - {}", self.title),
+            _ => self.title.clone(),
+        }
+    }
+}
+
+/// Converts a local filesystem path into a percent-encoded `file://` URL.
+pub fn path_to_file_url(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut url = String::with_capacity("file://".len() + raw.len());
+    url.push_str("file://");
+    for byte in raw.as_bytes() {
+        let is_unreserved = byte.is_ascii_alphanumeric()
+            || matches!(*byte, b'/' | b'-' | b'_' | b'.' | b'~');
+        if is_unreserved {
+            url.push(*byte as char);
+        } else {
+            url.push('%');
+            let hex = b"0123456789ABCDEF";
+            url.push(hex[(byte >> 4) as usize] as char);
+            url.push(hex[(byte & 0x0f) as usize] as char);
+        }
+    }
+    url
+}
+
+/// Reads file stat `(mtime_secs, file_size)` safely, defaulting to `(0, 0)` on failure.
+pub fn file_stat(path: &Path) -> (u64, u64) {
+    match fs::metadata(path) {
+        Ok(meta) => {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            (mtime, meta.len())
+        }
+        Err(_) => (0, 0),
+    }
+}
+
+fn filename_fallback(path: &Path) -> String {
+    path.file_stem()
+        .or_else(|| path.file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Unknown".to_string())
+}
+
+fn non_empty(value: Option<std::borrow::Cow<'_, str>>) -> Option<String> {
+    value
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn mime_extension(mime: Option<&MimeType>) -> &'static str {
+    match mime {
+        Some(MimeType::Jpeg) => "jpg",
+        Some(MimeType::Png) => "png",
+        Some(MimeType::Gif) => "gif",
+        Some(MimeType::Bmp) => "bmp",
+        Some(MimeType::Tiff) => "tiff",
+        _ => "img",
+    }
+}
+
+fn cache_cover_art(
+    pictures: &[lofty::picture::Picture],
+    cover_dir: &Path,
+) -> Option<PathBuf> {
+    let pic = pictures
+        .iter()
+        .find(|p| p.pic_type() == PictureType::CoverFront)
+        .or_else(|| pictures.first())?;
+    let data = pic.data();
+    if data.is_empty() {
+        return None;
+    }
+
+    let hash = fnv1a_64(data);
+    let ext = mime_extension(pic.mime_type());
+    let dest = cover_dir.join(format!("{hash:016x}.{ext}"));
+
+    if dest.is_file() {
+        return Some(dest);
+    }
+    if fs::create_dir_all(cover_dir).is_err() {
+        return None;
+    }
+    if fs::write(&dest, data).is_err() {
+        return None;
+    }
+    Some(dest)
+}
+
+/// Extracts metadata and optional embedded cover art from `path`.
+///
+/// Never fails on missing or unsupported tags; falls back to the filename stem.
+pub fn extract_metadata(path: &Path, cover_dir: &Path) -> Track {
+    let (mtime_secs, file_size) = file_stat(path);
+    let fallback_title = filename_fallback(path);
+
+    let mut track = Track {
+        path: path.to_path_buf(),
+        title: fallback_title,
+        artist: None,
+        album: None,
+        album_artist: None,
+        genre: None,
+        track_number: None,
+        duration_ms: 0,
+        mtime_secs,
+        file_size,
+        cover_art_path: None,
+    };
+
+    let Ok(tagged_file) = lofty::read_from_path(path) else {
+        return track;
+    };
+
+    track.duration_ms = tagged_file.properties().duration().as_millis() as u64;
+
+    let Some(tag) = tagged_file.primary_tag().or_else(|| tagged_file.first_tag()) else {
+        return track;
+    };
+
+    if let Some(title) = non_empty(tag.title()) {
+        track.title = title;
+    }
+    track.artist = non_empty(tag.artist());
+    track.album = non_empty(tag.album());
+    track.album_artist = tag
+        .get_string(&ItemKey::AlbumArtist)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    track.genre = non_empty(tag.genre());
+    track.track_number = tag.track();
+    track.cover_art_path = cache_cover_art(tag.pictures(), cover_dir);
+
+    track
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_tmp_dir(prefix: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("{prefix}_{nanos}"))
+    }
+
+    #[test]
+    fn path_to_file_url_encodes_spaces_and_preserves_slashes() {
+        let url = path_to_file_url(Path::new("/home/user/My Music/01 Track Name.flac"));
+        assert_eq!(url, "file:///home/user/My%20Music/01%20Track%20Name.flac");
+    }
+
+    #[test]
+    fn extract_metadata_falls_back_to_filename_on_untagged_wav() {
+        let dir = unique_tmp_dir("reverie_meta_test");
+        let _ = fs::create_dir_all(&dir);
+        let wav_path = dir.join("Night Drive.wav");
+        let cover_dir = dir.join("covers");
+
+        // Write a minimal valid 44-byte silent WAV header (0 samples).
+        let mut wav = Vec::with_capacity(44);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&36u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&44100u32.to_le_bytes());
+        wav.extend_from_slice(&88200u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&0u32.to_le_bytes());
+        let _ = fs::write(&wav_path, wav);
+
+        let track = extract_metadata(&wav_path, &cover_dir);
+        assert_eq!(track.title, "Night Drive");
+        assert_eq!(track.artist, None);
+        assert_eq!(track.display_artist(), "Unknown Artist");
+        assert_eq!(track.format_label(), "Night Drive");
+        assert_eq!(track.cover_art_path, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -1,1 +1,36 @@
-//! Configuration, playlists, and session persistence (Stage 7).
+//! Configuration and XDG directory helpers.
+
+use std::env;
+use std::path::PathBuf;
+
+fn xdg_dir(env_var: &str, home_fallback: &str, tmp_fallback: &str) -> PathBuf {
+    if let Some(dir) = env::var_os(env_var).filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir).join("reverie");
+    }
+    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join(home_fallback).join("reverie");
+    }
+    PathBuf::from(tmp_fallback)
+}
+
+pub fn cache_dir() -> PathBuf {
+    xdg_dir("XDG_CACHE_HOME", ".cache", "/tmp/reverie-cache")
+}
+
+#[allow(dead_code)]
+pub fn config_dir() -> PathBuf {
+    xdg_dir("XDG_CONFIG_HOME", ".config", "/tmp/reverie-config")
+}
+
+#[allow(dead_code)]
+pub fn data_dir() -> PathBuf {
+    xdg_dir("XDG_DATA_HOME", ".local/share", "/tmp/reverie-data")
+}
+
+pub fn library_cache_path() -> PathBuf {
+    cache_dir().join("library_index.json")
+}
+
+pub fn cover_cache_dir() -> PathBuf {
+    cache_dir().join("covers")
+}
