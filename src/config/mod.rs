@@ -20,9 +20,12 @@ pub fn cache_dir() -> PathBuf {
     xdg_dir("XDG_CACHE_HOME", ".cache", "/tmp/reverie-cache")
 }
 
-#[allow(dead_code)]
 pub fn config_dir() -> PathBuf {
     xdg_dir("XDG_CONFIG_HOME", ".config", "/tmp/reverie-config")
+}
+
+pub fn theme_path() -> PathBuf {
+    config_dir().join("theme.json")
 }
 
 pub fn data_dir() -> PathBuf {
@@ -43,4 +46,21 @@ pub fn playlists_dir() -> PathBuf {
 
 pub fn session_path() -> PathBuf {
     data_dir().join("session.json")
+}
+
+/// Returns the user's Music directory if it exists.
+pub fn default_music_dir() -> Option<PathBuf> {
+    if let Some(dir) = env::var_os("XDG_MUSIC_DIR").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(dir);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(home).join("Music");
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    None
 }

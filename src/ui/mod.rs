@@ -1,32 +1,112 @@
-//! Minimal, nostalgic ratatui interface.
+//! Minimal, nostalgic ratatui interface with an italic Home screen and rounded panels.
 
 pub mod terminal;
+pub mod theme;
 
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Clear, LineGauge, List, ListItem, ListState, Paragraph,
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph,
 };
 
 use crate::config::playlists::PlaylistFile;
 use crate::input::InputMode;
+use crate::library::search::fuzzy_score;
 use crate::library::{Library, fuzzy_search_tracks};
 use crate::player::{PlaybackStatus, Player, RepeatMode};
 
 pub use terminal::TerminalGuard;
+pub use theme::{THEME_SLOTS, Theme, format_hex, parse_hex};
 
-// Muted, nostalgic palette (keeps terminal background via Color::Reset).
-const FG_PRIMARY: Color = Color::Rgb(218, 214, 204);
-const FG_MUTED: Color = Color::Rgb(138, 134, 126);
-const ACCENT: Color = Color::Rgb(198, 159, 108);
-const ACTIVE_BADGE: Color = Color::Rgb(143, 173, 136);
-const BORDER_DIM: Color = Color::Rgb(84, 82, 78);
-const ROW_SELECTED_BG: Color = Color::Rgb(48, 46, 43);
-const ROW_HOVER_BG: Color = Color::Rgb(36, 35, 33);
+// Colors are sourced dynamically from UiState::theme.
+
+const WORDMARK_ANSI: &[&str] = &[
+    "[0;97m▐[0;96;46m▄▄▄▄▄▄[0;37m▌  [0;97m▐[0;96;46m▄▄▄▄▄[0;37m▌[0;97m▐[0;96;46m▄▄[0;37m▌ [0;97m▐[0;96;46m▄▄[0;37m▌ [0;97m▐[0;96;46m▄▄▄▄▄[0;37m▌[0;97m▐[0;96;46m▄▄▄▄▄▄[0;37m▌ [0;97m▐[0;96;46m▄▄[0;37m▌ [0;97m▐[0;96;46m▄▄▄▄▄[0;37m▌[0m",
+    "[0;97m▐[0;96m██[0;36m▌[0;37m [0;97m▐[0;96m██[0;37m▌[0;97m▐[0;96m██[0;36m▌[0;37m    [0;97m▐[0;96m██[0;37m▌ [0;97m▐[0;96m██[0;37m▌[0;97m▐[0;96m██[0;36m▌[0;37m    [0;97m▐[0;96m██[0;36m▌[0;37m [0;97m▐[0;96m██[0;37m▌[0;97m▐[0;96m██[0;37m▌[0;97m▐[0;96m██[0;36m▌[0;37m    [0m",
+    "[0;97m▐[0;96m██████[0;36m▌[0;37m [0;97m▐[0;96m████[0;37m▌  [0;97m▐[0;96m██[0;37m▌ [0;97m▐[0;96m██[0;37m▌[0;97m▐[0;96m████[0;37m▌  [0;97m▐[0;96m██████[0;36m▌[0;37m [0;97m▐[0;96m██[0;36m▌[0;97m▐[0;96m████[0;37m▌  [0m",
+    "[0;94m▐[0;97m▀▀[0;34m▌[0;37m [0;94m▐[0;97m▀▀[0;34m▌[0;94m▐[0;97m▀▀[0;34m▌[0;37m     [0;94m▐[0;97m▀▀[0;94;44m▌[0;97m▀▀[0;34m▌[0;37m [0;94m▐[0;97m▀▀[0;34m▌[0;37m    [0;94m▐[0;97m▀▀[0;34m▌[0;37m [0;94m▐[0;97m▀▀[0;34m▌[0;94m▐[0;97m▀▀[0;34m▌[0;94m▐[0;97m▀▀[0;34m▌[0;37m    [0m",
+    "[0;96m▐[0;94;44m▄▄[0;36m▌[0;37m [0;96m▐[0;94;44m▄▄[0;36m▌[0;37m [0;96m▐[0;94;44m▄▄▄▄▄[0;36m▌[0;37m [0;34m·[0;96m▐[0;94;44m▄▄▄[0;36m▌[0;37m   [0;96m▐[0;94;44m▄▄▄▄▄[0;36m▌[0;96m▐[0;94;44m▄▄[0;36m▌[0;37m [0;96m▐[0;94;44m▄▄[0;36m▌[0;96m▐[0;94;44m▄▄[0;36m▌[0;37m [0;96m▐[0;94;44m▄▄▄▄▄[0;36m▌[0m",
+];
+
+fn parse_ansi_logo_line(raw: &'static str, theme: &Theme) -> Line<'static> {
+    let mut spans = Vec::new();
+    let mut style = Style::default();
+    let mut rest = raw;
+
+    while let Some(open) = rest.find('[') {
+        if open > 0 {
+            spans.push(Span::styled(&rest[..open], style));
+        }
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('m') else {
+            spans.push(Span::styled(after_open, style));
+            rest = "";
+            break;
+        };
+        let codes = &after_open[..close];
+        for code in codes.split(';') {
+            match code {
+                "0" => style = Style::default(),
+                "34" => style = style.fg(theme.c_border()),
+                "36" => style = style.fg(theme.c_secondary()),
+                "37" => style = style.fg(theme.c_ink_soft()),
+                "44" => style = style.bg(theme.c_secondary()),
+                "46" => style = style.bg(theme.c_accent()),
+                "94" => style = style.fg(theme.c_secondary()),
+                "96" => style = style.fg(theme.c_accent()),
+                "97" => style = style.fg(theme.c_ink_primary()),
+                _ => {}
+            }
+        }
+        rest = &after_open[close + 1..];
+    }
+
+    if !rest.is_empty() {
+        spans.push(Span::styled(rest, style));
+    }
+    Line::from(spans)
+}
+
+/// Active top-level screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Screen {
+    #[default]
+    Home,
+    Player,
+}
+
+/// Interactive actions listed on the Home screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HomeItem {
+    Resume,
+    OpenMusic(PathBuf),
+    Browse,
+    Playlists,
+    Themes,
+    Quit,
+}
+
+/// Entry kind inside the folders-only browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserEntryKind {
+    OpenCurrent,
+    Parent,
+    SubDir,
+}
+
+/// One row inside the built-in folder browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub kind: BrowserEntryKind,
+}
 
 /// Clickable controls inside the now-playing bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +131,14 @@ pub enum HoverTarget {
 /// Terminal rects captured during render for accurate mouse hit-testing.
 #[derive(Debug, Default, Clone)]
 pub struct LayoutRects {
+    pub header_home: Rect,
+    pub header_viz: Rect,
+    pub header_queue: Rect,
+    pub header_theme: Rect,
+    pub header_help: Rect,
+    pub overlay_rect: Rect,
+    pub overlay_list_inner: Rect,
+    pub overlay_search_bar: Rect,
     pub library_list_inner: Rect,
     pub queue_list_inner: Rect,
     pub progress_bar: Rect,
@@ -72,7 +160,12 @@ pub enum FocusPane {
 
 /// UI state decoupled from audio playback.
 pub struct UiState {
+    pub screen: Screen,
     pub focus: FocusPane,
+    pub show_queue: bool,
+    pub show_visualizer: bool,
+    pub visualizer_fps: u32,
+    pub viz_bars: Vec<f32>,
     pub mode: InputMode,
     pub library_state: ListState,
     pub queue_state: ListState,
@@ -82,9 +175,26 @@ pub struct UiState {
     pub playlist_state: ListState,
     pub playlist_name_input: String,
     pub active_playlist: Option<String>,
-    pub status_message: Option<String>,
+    pub source_label: String,
+    pub home_items: Vec<HomeItem>,
+    pub home_selected: usize,
+    pub home_hovered: Option<usize>,
+    pub home_item_rects: Vec<Rect>,
+    pub home_resume_label: Option<String>,
+    pub browser_dir: PathBuf,
+    pub browser_entries: Vec<BrowserEntry>,
+    pub browser_query: String,
+    pub browser_filtered: Vec<usize>,
+    pub browser_state: ListState,
+    status_message: Option<(String, Instant)>,
     pub layout: LayoutRects,
     pub hovered: Option<HoverTarget>,
+    pub theme: Theme,
+    pub theme_before_menu: Option<Theme>,
+    pub theme_presets: Vec<Theme>,
+    pub theme_state: ListState,
+    pub theme_slot_state: ListState,
+    pub theme_hex_input: String,
     pub dragging_queue_index: Option<usize>,
     pub dirty: bool,
 }
@@ -99,8 +209,17 @@ impl UiState {
         if queue_len > 0 {
             queue_state.select(Some(0));
         }
+        let browser_dir = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| PathBuf::from("."));
         Self {
+            screen: Screen::Home,
             focus: FocusPane::Library,
+            show_queue: false,
+            show_visualizer: false,
+            visualizer_fps: 60,
+            viz_bars: Vec::new(),
             mode: InputMode::Normal,
             library_state,
             queue_state,
@@ -110,12 +229,73 @@ impl UiState {
             playlist_state: ListState::default(),
             playlist_name_input: String::new(),
             active_playlist: None,
+            source_label: String::new(),
+            home_items: Vec::new(),
+            home_selected: 0,
+            home_hovered: None,
+            home_item_rects: Vec::new(),
+            home_resume_label: None,
+            browser_dir,
+            browser_entries: Vec::new(),
+            browser_query: String::new(),
+            browser_filtered: Vec::new(),
+            browser_state: ListState::default(),
             status_message: None,
             layout: LayoutRects::default(),
             hovered: None,
+            theme: Theme::default(),
+            theme_before_menu: None,
+            theme_presets: Theme::presets(),
+            theme_state: ListState::default(),
+            theme_slot_state: ListState::default(),
+            theme_hex_input: String::new(),
             dragging_queue_index: None,
             dirty: true,
         }
+    }
+
+    pub fn set_status(&mut self, msg: impl Into<String>) {
+        self.status_message = Some((msg.into(), Instant::now()));
+        self.dirty = true;
+    }
+
+    pub fn clear_status(&mut self) {
+        if self.status_message.take().is_some() {
+            self.dirty = true;
+        }
+    }
+
+    pub fn status_display(&self) -> Option<(&str, Color)> {
+        let (msg, since) = self.status_message.as_ref()?;
+        let elapsed = since.elapsed().as_secs_f32();
+        const HOLD_SECS: f32 = 5.0;
+        const FADE_SECS: f32 = 1.2;
+        if elapsed < HOLD_SECS {
+            return Some((msg.as_str(), self.theme.c_accent()));
+        }
+        let fade_t = (elapsed - HOLD_SECS) / FADE_SECS;
+        if fade_t >= 1.0 {
+            return None;
+        }
+        let inv = 1.0 - fade_t;
+        let (ar, ag, ab) = self.theme.accent;
+        let (br, bg, bb) = self.theme.selected_bg;
+        let r = (ar as f32 * inv + br as f32 * fade_t) as u8;
+        let g = (ag as f32 * inv + bg as f32 * fade_t) as u8;
+        let b = (ab as f32 * inv + bb as f32 * fade_t) as u8;
+        Some((msg.as_str(), Color::Rgb(r, g, b)))
+    }
+
+    pub fn tick_status(&mut self) -> bool {
+        let Some((_, since)) = &self.status_message else {
+            return false;
+        };
+        let elapsed = since.elapsed();
+        if elapsed >= Duration::from_millis(6200) {
+            self.status_message = None;
+            return true;
+        }
+        elapsed >= Duration::from_secs(5)
     }
 
     pub fn update_filter(&mut self, library: &Library) {
@@ -129,6 +309,87 @@ impl UiState {
 
     pub fn clamp_playlist_selection(&mut self) {
         clamp_list_state(&mut self.playlist_state, self.playlists.len());
+    }
+
+    pub fn move_home_selection(&mut self, delta: isize) {
+        if self.home_items.is_empty() {
+            self.home_selected = 0;
+            return;
+        }
+        let next = (self.home_selected as isize + delta)
+            .clamp(0, (self.home_items.len() - 1) as isize) as usize;
+        self.home_selected = next;
+    }
+
+    pub fn load_browser_dir(&mut self, dir: PathBuf) {
+        let mut dirs = Vec::new();
+
+        if let Ok(read_dir) = fs::read_dir(&dir) {
+            for entry in read_dir.flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    continue;
+                }
+                if path.is_dir() {
+                    dirs.push(BrowserEntry {
+                        name,
+                        path,
+                        kind: BrowserEntryKind::SubDir,
+                    });
+                }
+            }
+        }
+
+        dirs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+
+        let mut entries = Vec::with_capacity(dirs.len() + 2);
+        entries.push(BrowserEntry {
+            name: "open this folder".to_string(),
+            path: dir.clone(),
+            kind: BrowserEntryKind::OpenCurrent,
+        });
+        if let Some(parent) = dir.parent() {
+            entries.push(BrowserEntry {
+                name: "..".to_string(),
+                path: parent.to_path_buf(),
+                kind: BrowserEntryKind::Parent,
+            });
+        }
+        entries.extend(dirs);
+
+        self.browser_dir = dir;
+        self.browser_entries = entries;
+        self.browser_query.clear();
+        self.update_browser_filter();
+    }
+
+    pub fn update_browser_filter(&mut self) {
+        let q = self.browser_query.trim();
+        if q.is_empty() {
+            self.browser_filtered = (0..self.browser_entries.len()).collect();
+        } else {
+            let mut scored: Vec<(usize, i64)> = self
+                .browser_entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.kind == BrowserEntryKind::SubDir)
+                .filter_map(|(idx, entry)| fuzzy_score(q, &entry.name).map(|s| (idx, s)))
+                .collect();
+            scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            self.browser_filtered = scored.into_iter().map(|(idx, _)| idx).collect();
+        }
+        clamp_list_state(&mut self.browser_state, self.browser_filtered.len());
+    }
+
+    pub fn selected_browser_entry(&self) -> Option<&BrowserEntry> {
+        let pos = self.browser_state.selected()?;
+        let &entry_idx = self.browser_filtered.get(pos)?;
+        self.browser_entries.get(entry_idx)
+    }
+
+    pub fn move_browser_selection(&mut self, delta: isize) {
+        move_list_state(&mut self.browser_state, self.browser_filtered.len(), delta);
     }
 
     pub fn selected_library_track_index(&self) -> Option<usize> {
@@ -160,6 +421,32 @@ impl UiState {
     pub fn scroll_queue(&mut self, queue_len: usize, delta: isize) {
         let height = self.layout.queue_list_inner.height as usize;
         scroll_list_offset(&mut self.queue_state, queue_len, height, delta);
+    }
+
+    pub fn scroll_browser(&mut self, delta: isize) {
+        let len = self.browser_filtered.len();
+        let height = self.layout.overlay_list_inner.height as usize;
+        scroll_list_offset(&mut self.browser_state, len, height, delta);
+    }
+
+    pub fn move_theme_selection(&mut self, delta: isize) {
+        move_list_state(&mut self.theme_state, self.theme_presets.len(), delta);
+    }
+
+    pub fn move_theme_slot_selection(&mut self, delta: isize) {
+        move_list_state(&mut self.theme_slot_state, THEME_SLOTS.len(), delta);
+    }
+
+    pub fn scroll_themes(&mut self, delta: isize) {
+        let len = self.theme_presets.len();
+        let height = self.layout.overlay_list_inner.height as usize;
+        scroll_list_offset(&mut self.theme_state, len, height, delta);
+    }
+
+    pub fn scroll_playlists(&mut self, delta: isize) {
+        let len = self.playlists.len();
+        let height = self.layout.overlay_list_inner.height as usize;
+        scroll_list_offset(&mut self.playlist_state, len, height, delta);
     }
 
     pub fn jump_selection(&mut self, top: bool, queue_len: usize) {
@@ -210,7 +497,7 @@ fn move_list_state(state: &mut ListState, len: usize, delta: isize) {
         return;
     }
     let current = state.selected().unwrap_or(0) as isize;
-    let next = (current + delta).clamp(0, (len - 1) as isize) as usize;
+    let next = current.saturating_add(delta).clamp(0, (len - 1) as isize) as usize;
     state.select(Some(next));
 }
 
@@ -221,6 +508,14 @@ fn scroll_list_offset(state: &mut ListState, len: usize, view_height: usize, del
     let max_offset = len.saturating_sub(view_height);
     let next = (state.offset() as isize + delta).clamp(0, max_offset as isize) as usize;
     *state.offset_mut() = next;
+    // Keep selection inside the visible viewport so Ratatui's List does not snap offset back.
+    let visible_end = (next + view_height - 1).min(len - 1);
+    match state.selected() {
+        Some(sel) if sel < next => state.select(Some(next)),
+        Some(sel) if sel > visible_end => state.select(Some(visible_end)),
+        None => state.select(Some(next)),
+        _ => {}
+    }
 }
 
 pub fn format_time(secs: f64) -> String {
@@ -230,78 +525,537 @@ pub fn format_time(secs: f64) -> String {
     format!("{m:02}:{s:02}")
 }
 
-fn truncate_to_width(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
+fn display_width(text: &str) -> usize {
+    Span::raw(text).width()
+}
+
+fn truncate_display_width(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
         return String::new();
     }
-    let count = text.chars().count();
-    if count <= max_chars {
+    if display_width(text) <= max_width {
         return text.to_string();
     }
-    if max_chars == 1 {
+    if max_width == 1 {
         return "…".to_string();
     }
-    let mut out: String = text.chars().take(max_chars - 1).collect();
+    let mut out = String::new();
+    let mut used = 0;
+    let limit = max_width - 1;
+    for ch in text.chars() {
+        let mut buf = [0u8; 4];
+        let cw = display_width(ch.encode_utf8(&mut buf));
+        if used + cw > limit {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
     out.push('…');
     out
 }
 
-fn track_label_for_path(library: &Library, path: &Path) -> String {
-    if let Some(track) = library.get_by_path(path) {
-        return track.format_label();
+fn pad_to_display_width(text: &str, width: usize) -> String {
+    let out = truncate_display_width(text, width);
+    let pad = width.saturating_sub(display_width(&out));
+    if pad > 0 {
+        format!("{out}{}", " ".repeat(pad))
+    } else {
+        out
     }
-    path.file_name()
+}
+
+fn track_parts_for_path<'a>(library: &'a Library, path: &'a Path) -> (String, Option<String>) {
+    if let Some(track) = library.get_by_path(path) {
+        return (track.title.clone(), track.artist.clone());
+    }
+    let name = path
+        .file_stem()
+        .or_else(|| path.file_name())
         .and_then(|n| n.to_str())
         .unwrap_or("unknown")
-        .to_string()
+        .to_string();
+    (name, None)
 }
 
-fn pane_border_style(focused: bool) -> Style {
+fn pane_border_style(focused: bool, theme: &Theme) -> Style {
     if focused {
-        Style::default().fg(ACCENT)
+        Style::default().fg(theme.c_accent())
     } else {
-        Style::default().fg(BORDER_DIM)
+        Style::default().fg(theme.c_border())
     }
 }
 
-fn inner_rect(rect: Rect) -> Rect {
+fn padded_inner_rect(rect: Rect) -> Rect {
     Rect::new(
-        rect.x.saturating_add(1),
+        rect.x.saturating_add(2),
         rect.y.saturating_add(1),
-        rect.width.saturating_sub(2),
+        rect.width.saturating_sub(4),
         rect.height.saturating_sub(2),
     )
 }
 
-/// Renders the entire `reverie` TUI frame and updates `state.layout`.
+/// Renders either the aesthetic Home screen or the Player screen plus any active overlay.
 pub fn render(frame: &mut Frame, state: &mut UiState, player: &Player, library: &Library) {
     let area = frame.area();
+    state.layout.overlay_rect = Rect::default();
+    state.layout.overlay_list_inner = Rect::default();
+    state.layout.overlay_search_bar = Rect::default();
+
+    match state.screen {
+        Screen::Home => render_home_screen(frame, area, state),
+        Screen::Player => render_player_screen(frame, area, state, player, library),
+    }
+
+    match state.mode {
+        InputMode::Help => render_help_overlay(frame, area, state),
+        InputMode::Playlists | InputMode::PlaylistCreate => {
+            render_playlists_overlay(frame, area, state)
+        }
+        InputMode::Browse | InputMode::BrowseSearch => render_browser_overlay(frame, area, state),
+        InputMode::Themes | InputMode::ThemeCustom | InputMode::ThemeHexEdit => {
+            render_themes_overlay(frame, area, state)
+        }
+        _ => {}
+    }
+}
+
+fn render_home_screen(frame: &mut Frame, area: Rect, state: &mut UiState) {
+    state.home_item_rects.clear();
+    state.layout = LayoutRects::default();
+
+    let use_big_wordmark = area.width >= 58 && area.height >= 17;
+    let logo_h = if use_big_wordmark {
+        WORDMARK_ANSI.len() as u16
+    } else {
+        1
+    };
+    let menu_items_h = state.home_items.len() as u16;
+    let menu_box_h = menu_items_h.saturating_add(4).max(5);
+    let total_h = logo_h + 1 + 1 + 1 + 1 + 1 + menu_box_h + 2;
+    let top_pad = area.height.saturating_sub(total_h) / 2;
+
+    let mut y = area.y + top_pad;
+
+    if use_big_wordmark {
+        let logo_rect = Rect::new(area.x, y, area.width, logo_h);
+        let lines: Vec<Line> = WORDMARK_ANSI
+            .iter()
+            .map(|&row| parse_ansi_logo_line(row, &state.theme))
+            .collect();
+        frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), logo_rect);
+        y += logo_h + 1;
+    } else if y < area.y + area.height {
+        let logo_rect = Rect::new(area.x, y, area.width, 1);
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                "reverie",
+                Style::default()
+                    .fg(state.theme.c_accent())
+                    .add_modifier(Modifier::ITALIC | Modifier::BOLD),
+            ))
+            .alignment(Alignment::Center),
+            logo_rect,
+        );
+        y += 2;
+    }
+
+    if y < area.y + area.height {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    "·  ",
+                    Style::default().fg(state.theme.c_border()),
+                ),
+                Span::styled(
+                    "music for the terminal",
+                    Style::default()
+                        .fg(state.theme.c_secondary())
+                        .add_modifier(Modifier::ITALIC),
+                ),
+                Span::styled(
+                    "  ·",
+                    Style::default().fg(state.theme.c_border()),
+                ),
+            ]))
+            .alignment(Alignment::Center),
+            Rect::new(area.x, y, area.width, 1),
+        );
+        y += 2;
+    }
+
+    if y < area.y + area.height {
+        let half = 12usize.min(area.width.saturating_sub(10) as usize / 2);
+        let dash = "─".repeat(half);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(dash.clone(), Style::default().fg(state.theme.c_border())),
+                Span::styled("  ◦  ", Style::default().fg(state.theme.c_accent())),
+                Span::styled(dash, Style::default().fg(state.theme.c_border())),
+            ]))
+            .alignment(Alignment::Center),
+            Rect::new(area.x, y, area.width, 1),
+        );
+        y += 2;
+    }
+
+    let card_w = 52u16.min(area.width.saturating_sub(4));
+    let card_x = area.x + (area.width.saturating_sub(card_w)) / 2;
+    let remaining_h = (area.y + area.height).saturating_sub(y);
+    if remaining_h >= 5 && card_w >= 14 {
+        let card_h = menu_box_h.min(remaining_h);
+        let card_rect = Rect::new(card_x, y, card_w, card_h);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(state.theme.c_border()))
+            .padding(Padding::new(1, 1, 1, 1));
+        let inner = block.inner(card_rect);
+        frame.render_widget(block, card_rect);
+
+        let inner_w = inner.width as usize;
+        for (i, item) in state.home_items.iter().enumerate() {
+            if i as u16 >= inner.height {
+                break;
+            }
+            let row_rect = Rect::new(inner.x, inner.y + i as u16, inner.width, 1);
+            state.home_item_rects.push(row_rect);
+
+            let selected = i == state.home_selected;
+            let hovered = state.home_hovered == Some(i);
+
+            let (icon, label, hint, is_themes) = match item {
+                HomeItem::Resume => (
+                    "▶",
+                    "resume session".to_string(),
+                    state.home_resume_label.clone().unwrap_or_default(),
+                    false,
+                ),
+                HomeItem::OpenMusic(path) => (
+                    "♪",
+                    "open music".to_string(),
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Music")
+                        .to_string(),
+                    false,
+                ),
+                HomeItem::Browse => ("▸", "browse folder".to_string(), "o".to_string(), false),
+                HomeItem::Playlists => {
+                    let count = state.playlists.len();
+                    (
+                        "≡",
+                        "playlists".to_string(),
+                        if count == 0 {
+                            "empty".to_string()
+                        } else {
+                            format!("{count}")
+                        },
+                        false,
+                    )
+                }
+                HomeItem::Themes => ("◈", "themes".to_string(), state.theme.name.clone(), true),
+                HomeItem::Quit => ("×", "quit".to_string(), "q".to_string(), false),
+            };
+
+            let bar = if selected { "▎ " } else { "  " };
+            let icon_part = format!("{icon}  ");
+            let dots_w = if is_themes { 4usize } else { 0usize }; // "••• "
+            let left_w = display_width(bar) + display_width(&icon_part) + display_width(&label);
+            let hint_budget = inner_w.saturating_sub(left_w + dots_w + 3);
+            let hint_trimmed = truncate_display_width(&hint, hint_budget);
+            let gap = inner_w
+                .saturating_sub(left_w)
+                .saturating_sub(dots_w)
+                .saturating_sub(display_width(&hint_trimmed))
+                .saturating_sub(1);
+
+            let bg = if selected {
+                state.theme.c_selected_bg()
+            } else if hovered {
+                state.theme.c_hover_bg()
+            } else {
+                Color::Reset
+            };
+            let label_style = if selected {
+                Style::default()
+                    .fg(state.theme.c_ink_primary())
+                    .bg(bg)
+                    .add_modifier(Modifier::ITALIC | Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(state.theme.c_ink_soft())
+                    .bg(bg)
+                    .add_modifier(Modifier::ITALIC)
+            };
+            let icon_color = if selected {
+                state.theme.c_accent()
+            } else {
+                state.theme.c_ink_muted()
+            };
+
+            let mut spans = vec![
+                Span::styled(bar, Style::default().fg(state.theme.c_accent()).bg(bg)),
+                Span::styled(icon_part, Style::default().fg(icon_color).bg(bg)),
+                Span::styled(label, label_style),
+                Span::styled(" ".repeat(gap), Style::default().bg(bg)),
+            ];
+            if is_themes {
+                spans.push(Span::styled("•", Style::default().fg(state.theme.c_accent()).bg(bg)));
+                spans.push(Span::styled("•", Style::default().fg(state.theme.c_secondary()).bg(bg)));
+                spans.push(Span::styled("•", Style::default().fg(state.theme.c_tertiary()).bg(bg)));
+                spans.push(Span::styled(" ", Style::default().bg(bg)));
+            }
+            spans.push(Span::styled(
+                hint_trimmed,
+                Style::default()
+                    .fg(state.theme.c_ink_muted())
+                    .bg(bg)
+                    .add_modifier(Modifier::ITALIC),
+            ));
+            spans.push(Span::styled(" ", Style::default().bg(bg)));
+
+            frame.render_widget(Paragraph::new(Line::from(spans)), row_rect);
+        }
+
+        y += card_h + 1;
+    }
+
+    if let Some((msg, color)) = state.status_display() {
+        if y < area.y + area.height {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    msg,
+                    Style::default().fg(color).add_modifier(Modifier::ITALIC),
+                ))
+                .alignment(Alignment::Center),
+                Rect::new(area.x, y, area.width, 1),
+            );
+        }
+    }
+}
+
+fn render_player_screen(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut UiState,
+    player: &Player,
+    library: &Library,
+) {
+    let show_viz = state.show_visualizer && area.height >= 14;
     let vertical = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(5), Constraint::Length(5)])
+        .constraints(if show_viz {
+            vec![
+                Constraint::Length(1),
+                Constraint::Min(5),
+                Constraint::Length(6),
+                Constraint::Length(4),
+            ]
+        } else {
+            vec![
+                Constraint::Length(1),
+                Constraint::Min(5),
+                Constraint::Length(4),
+            ]
+        })
         .split(area);
 
-    let panes = if area.width >= 76 {
-        Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
-            .split(vertical[0])
+    render_header_bar(frame, vertical[0], state);
+
+    if state.show_queue {
+        let panes = if area.width >= 76 {
+            Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+                .split(vertical[1])
+        } else {
+            Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+                .split(vertical[1])
+        };
+        render_library_pane(frame, panes[0], state, player, library);
+        render_queue_pane(frame, panes[1], state, player, library);
     } else {
-        Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
-            .split(vertical[0])
-    };
-
-    render_library_pane(frame, panes[0], state, player, library);
-    render_queue_pane(frame, panes[1], state, player, library);
-    render_now_playing_bar(frame, vertical[1], state, player, library);
-
-    if state.mode == InputMode::Help {
-        render_help_overlay(frame, area);
-    } else if matches!(state.mode, InputMode::Playlists | InputMode::PlaylistCreate) {
-        render_playlists_overlay(frame, area, state);
+        state.layout.queue_list_inner = Rect::default();
+        render_library_pane(frame, vertical[1], state, player, library);
     }
+
+    if show_viz {
+        render_visualizer_pane(frame, vertical[2], state);
+        render_now_playing_bar(frame, vertical[3], state, player, library);
+    } else {
+        render_now_playing_bar(frame, vertical[2], state, player, library);
+    }
+}
+
+fn render_visualizer_pane(frame: &mut Frame, area: Rect, state: &UiState) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(state.theme.c_border()))
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.height == 0 || inner.width < 2 {
+        return;
+    }
+
+    const BLOCKS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let num_bars = ((inner.width as usize) + 1) / 2;
+    let total_rows = inner.height as usize;
+    let max_levels = total_rows * 8;
+
+    let mut heights = Vec::with_capacity(num_bars);
+    let src = &state.viz_bars;
+    for b in 0..num_bars {
+        let val = if src.is_empty() {
+            0.0
+        } else if src.len() == 1 || num_bars <= 1 {
+            src[0].clamp(0.0, 1.0)
+        } else {
+            let pos = b as f32 * (src.len() - 1) as f32 / (num_bars - 1) as f32;
+            let max_idx = src.len() - 1;
+            let idx0 = (pos.floor().max(0.0) as usize).min(max_idx);
+            let idx1 = (idx0 + 1).min(max_idx);
+            let frac = (pos - idx0 as f32).clamp(0.0, 1.0);
+            let interp = src[idx0] * (1.0 - frac) + src[idx1] * frac;
+            if interp.is_finite() {
+                interp.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        heights.push((val * max_levels as f32).round() as usize);
+    }
+
+    let mut lines = Vec::with_capacity(total_rows);
+    for row in 0..total_rows {
+        let row_from_bottom = total_rows - 1 - row;
+        let row_base = row_from_bottom * 8;
+        let mut spans = Vec::with_capacity(num_bars * 2);
+
+        for (b, &h) in heights.iter().enumerate() {
+            if b > 0 {
+                spans.push(Span::raw(" "));
+            }
+            if h > row_base {
+                let level = (h - row_base).min(8);
+                let ch = BLOCKS[level];
+                let color = if row_from_bottom + 1 >= total_rows && total_rows >= 3 {
+                    state.theme.c_secondary()
+                } else {
+                    state.theme.c_accent()
+                };
+                spans.push(Span::styled(ch.to_string(), Style::default().fg(color)));
+            } else if row_from_bottom == 0 {
+                spans.push(Span::styled("▁", Style::default().fg(state.theme.c_border())));
+            } else {
+                spans.push(Span::raw(" "));
+            }
+        }
+        lines.push(Line::from(spans));
+    }
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_header_bar(frame: &mut Frame, area: Rect, state: &mut UiState) {
+    let brand_icon = " ◈ ";
+    let brand_name = "reverie";
+    let brand_w = (display_width(brand_icon) + display_width(brand_name)) as u16;
+    state.layout.header_home = Rect::new(area.x, area.y, brand_w, 1);
+
+    let source = if state.source_label.is_empty() {
+        String::new()
+    } else {
+        format!("  ·  {}", state.source_label)
+    };
+    let viz_label = "▁▃▅ viz";
+    let queue_label = "≡ queue";
+    let theme_label = "◈ theme";
+    let help_label = "?";
+    let viz_w = display_width(viz_label);
+    let queue_w = display_width(queue_label);
+    let theme_w = display_width(theme_label);
+    let help_w = display_width(help_label);
+    let right_w = viz_w + 3 + queue_w + 3 + theme_w + 3 + help_w + 1;
+    let left_used = brand_w as usize + display_width(&source);
+    let show_right = (area.width as usize) > left_used + right_w + 2;
+
+    state.layout.header_viz = Rect::default();
+    state.layout.header_queue = Rect::default();
+    state.layout.header_theme = Rect::default();
+    state.layout.header_help = Rect::default();
+
+    let mut spans = vec![
+        Span::styled(brand_icon, Style::default().fg(state.theme.c_accent())),
+        Span::styled(
+            brand_name,
+            Style::default()
+                .fg(state.theme.c_accent())
+                .add_modifier(Modifier::ITALIC | Modifier::BOLD),
+        ),
+        Span::styled(
+            source,
+            Style::default()
+                .fg(state.theme.c_ink_muted())
+                .add_modifier(Modifier::ITALIC),
+        ),
+    ];
+
+    if show_right {
+        let gap = (area.width as usize).saturating_sub(left_used + right_w);
+        let vx = area.x.saturating_add((left_used + gap) as u16);
+        let qx = vx.saturating_add(viz_w as u16 + 3);
+        let tx = qx.saturating_add(queue_w as u16 + 3);
+        let hx = tx.saturating_add(theme_w as u16 + 3);
+        state.layout.header_viz = Rect::new(vx, area.y, viz_w as u16, 1);
+        state.layout.header_queue = Rect::new(qx, area.y, queue_w as u16, 1);
+        state.layout.header_theme = Rect::new(tx, area.y, theme_w as u16, 1);
+        state.layout.header_help = Rect::new(hx, area.y, help_w as u16, 1);
+
+        spans.push(Span::raw(" ".repeat(gap)));
+        spans.push(Span::styled(
+            viz_label,
+            Style::default()
+                .fg(if state.show_visualizer {
+                    state.theme.c_accent()
+                } else {
+                    state.theme.c_ink_muted()
+                })
+                .add_modifier(Modifier::ITALIC),
+        ));
+        spans.push(Span::raw("   "));
+        spans.push(Span::styled(
+            queue_label,
+            Style::default()
+                .fg(if state.show_queue {
+                    state.theme.c_accent()
+                } else {
+                    state.theme.c_ink_muted()
+                })
+                .add_modifier(Modifier::ITALIC),
+        ));
+        spans.push(Span::raw("   "));
+        spans.push(Span::styled(
+            theme_label,
+            Style::default()
+                .fg(state.theme.c_ink_muted())
+                .add_modifier(Modifier::ITALIC),
+        ));
+        spans.push(Span::raw("   "));
+        spans.push(Span::styled(
+            help_label,
+            Style::default()
+                .fg(state.theme.c_ink_muted())
+                .add_modifier(Modifier::ITALIC),
+        ));
+        spans.push(Span::raw(" "));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn render_library_pane(
@@ -319,24 +1073,30 @@ fn render_library_pane(
             .split(area);
 
         let search_border = if state.mode == InputMode::Search {
-            Style::default().fg(ACCENT)
+            Style::default().fg(state.theme.c_accent())
         } else {
-            Style::default().fg(BORDER_DIM)
+            Style::default().fg(state.theme.c_border())
         };
-        let cursor = if state.mode == InputMode::Search { "_" } else { "" };
+        let cursor = if state.mode == InputMode::Search {
+            "_"
+        } else {
+            ""
+        };
         let search_box = Paragraph::new(Line::from(vec![
-            Span::styled("/ ", Style::default().fg(ACCENT)),
+            Span::styled("/ ", Style::default().fg(state.theme.c_accent())),
             Span::styled(
                 format!("{}{cursor}", state.search_query),
-                Style::default().fg(FG_PRIMARY),
+                Style::default()
+                    .fg(state.theme.c_ink_primary())
+                    .add_modifier(Modifier::ITALIC),
             ),
         ]))
         .block(
             Block::default()
-                .title(Span::styled(" Search ", Style::default().fg(FG_MUTED)))
                 .borders(Borders::ALL)
-                .border_type(BorderType::Plain)
-                .border_style(search_border),
+                .border_type(BorderType::Rounded)
+                .border_style(search_border)
+                .padding(Padding::horizontal(1)),
         );
         frame.render_widget(search_box, chunks[0]);
         chunks[1]
@@ -344,70 +1104,191 @@ fn render_library_pane(
         area
     };
 
-    state.layout.library_list_inner = inner_rect(list_area);
+    let title = format!(" library · {} ", state.filtered_library.len());
+    let focused = state.focus == FocusPane::Library || !state.show_queue;
+    let outer_block = Block::default()
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(if focused {
+                    state.theme.c_accent()
+                } else {
+                    state.theme.c_ink_muted()
+                })
+                .add_modifier(Modifier::ITALIC),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(pane_border_style(focused, &state.theme))
+        .padding(Padding::horizontal(1));
+    let inner = outer_block.inner(list_area);
+    frame.render_widget(outer_block, list_area);
+
+    let show_cols = inner.height >= 4 && inner.width >= 36;
+    let show_artist = inner.width >= 54;
+    let w = inner.width as usize;
+    let rem = w.saturating_sub(12);
+    let split_artist = show_artist && rem >= 24;
+    let (title_w, artist_w) = if split_artist {
+        let aw = (rem * 34 / 100).clamp(14, 34);
+        (rem.saturating_sub(aw + 2), aw)
+    } else {
+        (rem, 0)
+    };
+
+    let list_rect = if show_cols {
+        let parts = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(1),
+            ])
+            .split(inner);
+
+        let hdr_style = Style::default()
+            .fg(state.theme.c_ink_muted())
+            .add_modifier(Modifier::ITALIC);
+        let mut hdr_spans = vec![Span::styled("  #   ", hdr_style)];
+        if split_artist {
+            hdr_spans.push(Span::styled(
+                pad_to_display_width("title", title_w),
+                hdr_style,
+            ));
+            hdr_spans.push(Span::raw("  "));
+            hdr_spans.push(Span::styled(
+                pad_to_display_width("artist", artist_w),
+                hdr_style,
+            ));
+        } else {
+            hdr_spans.push(Span::styled(pad_to_display_width("title", rem), hdr_style));
+        }
+        hdr_spans.push(Span::styled("  time", hdr_style));
+        frame.render_widget(Paragraph::new(Line::from(hdr_spans)), parts[0]);
+        frame.render_widget(
+            Paragraph::new("─".repeat(w)).style(Style::default().fg(state.theme.c_border())),
+            parts[1],
+        );
+        parts[2]
+    } else {
+        inner
+    };
+
+    state.layout.library_list_inner = list_rect;
 
     let current_path = player.queue().current_path();
-    let inner_width = list_area.width.saturating_sub(2) as usize;
+    let is_paused = player.status() == PlaybackStatus::Paused;
     let hovered = state.hovered;
+    let selected_idx = state.library_state.selected();
 
-    let items: Vec<ListItem> = state
-        .filtered_library
-        .iter()
-        .enumerate()
-        .filter_map(|(row_idx, &lib_idx)| library.tracks().get(lib_idx).map(|t| (row_idx, t)))
-        .map(|(row_idx, track)| {
-            let is_playing = current_path == Some(track.path.as_path());
-            let is_hovered = hovered == Some(HoverTarget::LibraryRow(row_idx));
-            let marker = if is_playing { "▸ " } else { "  " };
-            let dur = if track.duration_ms > 0 {
-                format_time(track.duration_secs())
-            } else {
-                String::new()
-            };
-            let dur_len = dur.len();
-            let avail_label = inner_width
-                .saturating_sub(2)
-                .saturating_sub(if dur_len > 0 { dur_len + 1 } else { 0 });
-            let label = truncate_to_width(&track.format_label(), avail_label);
-            let pad = inner_width
-                .saturating_sub(2)
-                .saturating_sub(label.chars().count())
-                .saturating_sub(dur_len);
-
-            let fg = if is_playing { ACCENT } else { FG_PRIMARY };
-            let mut item = ListItem::new(Line::from(vec![
-                Span::styled(marker, Style::default().fg(ACCENT)),
-                Span::styled(label, Style::default().fg(fg)),
-                Span::raw(" ".repeat(pad)),
-                Span::styled(dur, Style::default().fg(FG_MUTED)),
-            ]));
-            if is_hovered {
-                item = item.style(Style::default().bg(ROW_HOVER_BG));
-            }
-            item
-        })
-        .collect();
-
-    let title = format!(" Library ({}) ", state.filtered_library.len());
-    let focused = state.focus == FocusPane::Library;
-    let list = List::new(items)
-        .block(
-            Block::default()
-                .title(Span::styled(
-                    title,
-                    Style::default().fg(if focused { ACCENT } else { FG_MUTED }),
-                ))
-                .borders(Borders::ALL)
-                .border_type(BorderType::Plain)
-                .border_style(pane_border_style(focused)),
-        )
-        .highlight_style(
+    let items: Vec<ListItem> = if state.filtered_library.is_empty() {
+        vec![ListItem::new(Line::from(Span::styled(
+            "  no matching tracks",
             Style::default()
-                .bg(ROW_SELECTED_BG)
-                .add_modifier(Modifier::BOLD),
-        );
+                .fg(state.theme.c_ink_muted())
+                .add_modifier(Modifier::ITALIC),
+        )))]
+    } else {
+        state
+            .filtered_library
+            .iter()
+            .enumerate()
+            .filter_map(|(row_idx, &lib_idx)| library.tracks().get(lib_idx).map(|t| (row_idx, t)))
+            .map(|(row_idx, track)| {
+                let is_playing = current_path == Some(track.path.as_path());
+                let is_selected = selected_idx == Some(row_idx);
+                let is_hovered = hovered == Some(HoverTarget::LibraryRow(row_idx));
 
-    frame.render_stateful_widget(list, list_area, &mut state.library_state);
+                let bar = if is_selected { "▎" } else { " " };
+                let bar_style = Style::default().fg(state.theme.c_accent());
+
+                let (idx_text, idx_style) = if is_playing {
+                    let glyph = if is_paused { " ⏸ " } else { " ▸ " };
+                    (glyph.to_string(), Style::default().fg(state.theme.c_accent()))
+                } else {
+                    (
+                        format!("{:>3}", row_idx + 1),
+                        Style::default().fg(if is_selected {
+                            state.theme.c_ink_muted()
+                        } else {
+                            state.theme.c_border()
+                        }),
+                    )
+                };
+
+                let title_style = if is_playing {
+                    Style::default()
+                        .fg(state.theme.c_accent())
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(state.theme.c_ink_primary())
+                };
+
+                let dur_raw = if track.duration_ms > 0 {
+                    format_time(track.duration_secs())
+                } else {
+                    String::new()
+                };
+                let dur_cell = if dur_raw.is_empty() {
+                    "      ".to_string()
+                } else {
+                    format!(" {:>5}", dur_raw)
+                };
+                let dur_style = Style::default().fg(if is_playing {
+                    state.theme.c_accent()
+                } else {
+                    state.theme.c_ink_muted()
+                });
+
+                let mut spans = vec![
+                    Span::styled(bar, bar_style),
+                    Span::styled(idx_text, idx_style),
+                    Span::raw("  "),
+                ];
+
+                if split_artist {
+                    spans.push(Span::styled(
+                        pad_to_display_width(&track.title, title_w),
+                        title_style,
+                    ));
+                    spans.push(Span::raw("  "));
+                    let (artist_text, artist_style) = match track.artist.as_deref() {
+                        Some(a) if !a.is_empty() => (
+                            a,
+                            Style::default()
+                                .fg(state.theme.c_secondary())
+                                .add_modifier(Modifier::ITALIC),
+                        ),
+                        _ => ("—", Style::default().fg(state.theme.c_border())),
+                    };
+                    spans.push(Span::styled(
+                        pad_to_display_width(artist_text, artist_w),
+                        artist_style,
+                    ));
+                } else {
+                    spans.push(Span::styled(
+                        pad_to_display_width(&track.title, rem),
+                        title_style,
+                    ));
+                }
+                spans.push(Span::styled(dur_cell, dur_style));
+
+                let mut item = ListItem::new(Line::from(spans));
+                if is_hovered {
+                    item = item.style(Style::default().bg(state.theme.c_hover_bg()));
+                }
+                item
+            })
+            .collect()
+    };
+
+    let list = List::new(items).highlight_style(
+        Style::default()
+            .bg(state.theme.c_selected_bg())
+            .add_modifier(Modifier::BOLD),
+    );
+
+    frame.render_stateful_widget(list, list_rect, &mut state.library_state);
 }
 
 fn render_queue_pane(
@@ -417,10 +1298,11 @@ fn render_queue_pane(
     player: &Player,
     library: &Library,
 ) {
-    state.layout.queue_list_inner = inner_rect(area);
+    state.layout.queue_list_inner = padded_inner_rect(area);
 
     let current_idx = player.queue().current_index();
-    let inner_width = area.width.saturating_sub(2) as usize;
+    let selected_idx = state.queue_state.selected();
+    let inner_width = state.layout.queue_list_inner.width as usize;
     let hovered = state.hovered;
     let dragging = state.dragging_queue_index;
 
@@ -431,64 +1313,101 @@ fn render_queue_pane(
         .enumerate()
         .map(|(idx, path)| {
             let is_playing = current_idx == Some(idx);
+            let is_selected = selected_idx == Some(idx);
             let is_hovered = hovered == Some(HoverTarget::QueueRow(idx));
             let is_dragging = dragging == Some(idx);
-            let marker = if is_dragging {
-                "≡ "
+            let bar = if is_selected { "▎" } else { " " };
+            let prefix = if is_dragging {
+                "≡ ".to_string()
             } else if is_playing {
-                "▸ "
+                "▸ ".to_string()
             } else {
-                "  "
+                format!("{:02} ", idx + 1)
             };
-            let label = truncate_to_width(
-                &track_label_for_path(library, path),
-                inner_width.saturating_sub(2),
-            );
-            let fg = if is_playing || is_dragging {
-                ACCENT
+            let prefix_w = 1 + display_width(&prefix);
+            let avail = inner_width.saturating_sub(prefix_w);
+            let (title, artist) = track_parts_for_path(library, path);
+            let (t_out, a_out) = if let Some(a) = artist {
+                let sep = "  ·  ";
+                if display_width(&title) + display_width(sep) + display_width(&a) <= avail {
+                    (title, format!("{sep}{a}"))
+                } else {
+                    (truncate_display_width(&title, avail), String::new())
+                }
             } else {
-                FG_PRIMARY
+                (truncate_display_width(&title, avail), String::new())
+            };
+
+            let fg = if is_playing || is_dragging {
+                state.theme.c_accent()
+            } else {
+                state.theme.c_ink_primary()
             };
             let mut item = ListItem::new(Line::from(vec![
-                Span::styled(marker, Style::default().fg(ACCENT)),
-                Span::styled(label, Style::default().fg(fg)),
+                Span::styled(bar, Style::default().fg(state.theme.c_accent())),
+                Span::styled(
+                    prefix,
+                    Style::default().fg(if is_playing || is_dragging {
+                        state.theme.c_accent()
+                    } else {
+                        state.theme.c_ink_muted()
+                    }),
+                ),
+                Span::styled(t_out, Style::default().fg(fg)),
+                Span::styled(
+                    a_out,
+                    Style::default()
+                        .fg(state.theme.c_ink_muted())
+                        .add_modifier(Modifier::ITALIC),
+                ),
             ]));
             if is_dragging {
-                item = item.style(Style::default().bg(ROW_SELECTED_BG).add_modifier(Modifier::BOLD));
+                item = item.style(
+                    Style::default()
+                        .bg(state.theme.c_selected_bg())
+                        .add_modifier(Modifier::BOLD),
+                );
             } else if is_hovered {
-                item = item.style(Style::default().bg(ROW_HOVER_BG));
+                item = item.style(Style::default().bg(state.theme.c_hover_bg()));
             }
             item
         })
         .collect();
 
-    let title = format!(" Queue ({}) ", player.queue().len());
+    let title = format!(" queue · {} ", player.queue().len());
     let focused = state.focus == FocusPane::Queue;
     let list = List::new(items)
         .block(
             Block::default()
                 .title(Span::styled(
                     title,
-                    Style::default().fg(if focused { ACCENT } else { FG_MUTED }),
+                    Style::default()
+                        .fg(if focused { state.theme.c_accent() } else { state.theme.c_ink_muted() })
+                        .add_modifier(Modifier::ITALIC),
                 ))
                 .borders(Borders::ALL)
-                .border_type(BorderType::Plain)
-                .border_style(pane_border_style(focused)),
+                .border_type(BorderType::Rounded)
+                .border_style(pane_border_style(focused, &state.theme))
+                .padding(Padding::horizontal(1)),
         )
         .highlight_style(
             Style::default()
-                .bg(ROW_SELECTED_BG)
+                .bg(state.theme.c_selected_bg())
                 .add_modifier(Modifier::BOLD),
         );
 
     frame.render_stateful_widget(list, area, &mut state.queue_state);
 }
 
-fn control_style(hovered: bool, active: bool) -> Style {
-    let fg = if hovered || active { ACCENT } else { FG_MUTED };
+fn control_style(hovered: bool, active: bool, theme: &Theme) -> Style {
+    let fg = if hovered || active {
+        theme.c_accent()
+    } else {
+        theme.c_ink_muted()
+    };
     let mut style = Style::default().fg(fg);
     if hovered {
-        style = style.bg(ROW_SELECTED_BG).add_modifier(Modifier::BOLD);
+        style = style.bg(theme.c_selected_bg()).add_modifier(Modifier::BOLD);
     }
     style
 }
@@ -500,10 +1419,31 @@ fn render_now_playing_bar(
     player: &Player,
     library: &Library,
 ) {
-    let block = Block::default()
+    let (state_label, state_color) = match player.status() {
+        PlaybackStatus::Playing => (" playing ", state.theme.c_accent()),
+        PlaybackStatus::Paused => (" paused ", state.theme.c_secondary()),
+        PlaybackStatus::Stopped => (" stopped ", state.theme.c_ink_muted()),
+    };
+    let mut block = Block::default()
+        .title(Span::styled(
+            state_label,
+            Style::default()
+                .fg(state_color)
+                .add_modifier(Modifier::ITALIC),
+        ))
         .borders(Borders::ALL)
-        .border_type(BorderType::Plain)
-        .border_style(Style::default().fg(BORDER_DIM));
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(state.theme.c_border()))
+        .padding(Padding::horizontal(1));
+    if let Some((msg, color)) = state.status_display() {
+        block = block.title_bottom(
+            Line::from(Span::styled(
+                format!(" {msg} "),
+                Style::default().fg(color).add_modifier(Modifier::ITALIC),
+            ))
+            .alignment(Alignment::Right),
+        );
+    }
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -521,11 +1461,7 @@ fn render_now_playing_bar(
 
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-        ])
+        .constraints([Constraint::Length(1), Constraint::Length(1)])
         .split(inner);
 
     let icon = match player.status() {
@@ -534,35 +1470,41 @@ fn render_now_playing_bar(
         PlaybackStatus::Stopped => "■",
     };
 
-    let track_info = match player.queue().current_path() {
+    let (title_text, artist_text, album_text) = match player.queue().current_path() {
         Some(path) => {
             if let Some(track) = library.get_by_path(path) {
-                let mut text = track.format_label();
-                if let Some(album) = &track.album {
-                    text.push_str("  ·  ");
-                    text.push_str(album);
-                }
-                text
+                let artist = track
+                    .artist
+                    .as_ref()
+                    .map(|a| format!("  ·  {a}"))
+                    .unwrap_or_default();
+                let album = track
+                    .album
+                    .as_ref()
+                    .map(|a| format!("  ·  {a}"))
+                    .unwrap_or_default();
+                (track.title.clone(), artist, album)
             } else {
-                track_label_for_path(library, path)
+                let (t, a) = track_parts_for_path(library, path);
+                let artist = a.map(|s| format!("  ·  {s}")).unwrap_or_default();
+                (t, artist, String::new())
             }
         }
-        None => "No track".to_string(),
+        None => ("nothing playing".to_string(), String::new(), String::new()),
     };
 
-    // Build clickable right-side controls and volume bar.
     let pp_label = if player.status() == PlaybackStatus::Playing {
-        "[⏸]"
+        "⏸"
     } else {
-        "[▶]"
+        "▶"
     };
-    let prev_label = "[«]";
-    let next_label = "[»]";
-    let shf_label = "SHF";
+    let prev_label = "«";
+    let next_label = "»";
+    let shf_label = "⇄";
     let rpt_label = match player.queue().repeat() {
-        RepeatMode::Off => "RPT",
-        RepeatMode::One => "RPT:1",
-        RepeatMode::All => "RPT:all",
+        RepeatMode::Off => "↻",
+        RepeatMode::One => "↻¹",
+        RepeatMode::All => "↻",
     };
     let vol_pct = player.volume().clamp(0.0, 100.0);
     let vol_bar_len: usize = 8;
@@ -575,17 +1517,17 @@ fn render_now_playing_bar(
     let vol_pct_text = format!(" {:>3.0}%", vol_pct);
 
     let show_vol_bar = inner.width >= 56;
-    let controls_width = prev_label.chars().count()
-        + 1
-        + pp_label.chars().count()
-        + 1
-        + next_label.chars().count()
+    let controls_width = display_width(prev_label)
         + 2
-        + shf_label.chars().count()
-        + 1
-        + rpt_label.chars().count()
+        + display_width(pp_label)
+        + 2
+        + display_width(next_label)
+        + 3
+        + display_width(shf_label)
+        + 2
+        + display_width(rpt_label)
         + if show_vol_bar {
-            2 + vol_bar_len + vol_pct_text.chars().count()
+            3 + vol_bar_len + display_width(&vol_pct_text)
         } else {
             0
         };
@@ -593,40 +1535,53 @@ fn render_now_playing_bar(
     let controls_x = inner.x + inner.width.saturating_sub(controls_width as u16);
     let mut cx = controls_x;
     let cy = rows[0].y;
-
     let place_btn = |cx: &mut u16, text: &str| -> Rect {
-        let w = text.chars().count() as u16;
+        let w = display_width(text) as u16;
         let r = Rect::new(*cx, cy, w, 1);
-        *cx += w;
+        *cx = cx.saturating_add(w);
         r
     };
 
     if inner.width >= 36 {
         state.layout.btn_prev = place_btn(&mut cx, prev_label);
-        cx += 1;
-        state.layout.btn_play_pause = place_btn(&mut cx, pp_label);
-        cx += 1;
-        state.layout.btn_next = place_btn(&mut cx, next_label);
         cx += 2;
+        state.layout.btn_play_pause = place_btn(&mut cx, pp_label);
+        cx += 2;
+        state.layout.btn_next = place_btn(&mut cx, next_label);
+        cx += 3;
         state.layout.btn_shuffle = place_btn(&mut cx, shf_label);
-        cx += 1;
+        cx += 2;
         state.layout.btn_repeat = place_btn(&mut cx, rpt_label);
         if show_vol_bar {
-            cx += 2;
+            cx += 3;
             state.layout.volume_bar = Rect::new(cx, cy, vol_bar_len as u16, 1);
         }
     }
 
     let left_budget = if inner.width >= 36 {
-        (inner.width as usize).saturating_sub(controls_width + 4)
+        (inner.width as usize).saturating_sub(controls_width + 5)
     } else {
-        (inner.width as usize).saturating_sub(2)
+        (inner.width as usize).saturating_sub(3)
     };
-    let left_text = truncate_to_width(&track_info, left_budget);
+    let t_out = truncate_display_width(&title_text, left_budget);
+    let after_title = left_budget.saturating_sub(display_width(&t_out));
+    let a_out = if after_title >= 6 && !artist_text.is_empty() {
+        truncate_display_width(&artist_text, after_title)
+    } else {
+        String::new()
+    };
+    let after_artist = after_title.saturating_sub(display_width(&a_out));
+    let al_out = if after_artist >= 6 && !album_text.is_empty() {
+        truncate_display_width(&album_text, after_artist)
+    } else {
+        String::new()
+    };
     let gap = if inner.width >= 36 {
         (inner.width as usize)
             .saturating_sub(2)
-            .saturating_sub(left_text.chars().count())
+            .saturating_sub(display_width(&t_out))
+            .saturating_sub(display_width(&a_out))
+            .saturating_sub(display_width(&al_out))
             .saturating_sub(controls_width)
     } else {
         0
@@ -634,65 +1589,84 @@ fn render_now_playing_bar(
 
     let hovered = state.hovered;
     let mut top_spans = vec![
-        Span::styled(format!("{icon} "), Style::default().fg(ACCENT)),
-        Span::styled(left_text, Style::default().fg(FG_PRIMARY)),
+        Span::styled(format!("{icon} "), Style::default().fg(state.theme.c_accent())),
+        Span::styled(
+            t_out,
+            Style::default()
+                .fg(state.theme.c_ink_primary())
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            a_out,
+            Style::default()
+                .fg(state.theme.c_secondary())
+                .add_modifier(Modifier::ITALIC),
+        ),
+        Span::styled(
+            al_out,
+            Style::default()
+                .fg(state.theme.c_ink_muted())
+                .add_modifier(Modifier::ITALIC),
+        ),
         Span::raw(" ".repeat(gap)),
     ];
 
     if inner.width >= 36 {
         top_spans.push(Span::styled(
             prev_label,
-            control_style(hovered == Some(HoverTarget::Control(ControlId::Prev)), false),
+            control_style(hovered == Some(HoverTarget::Control(ControlId::Prev)), false, &state.theme),
         ));
-        top_spans.push(Span::raw(" "));
+        top_spans.push(Span::raw("  "));
         top_spans.push(Span::styled(
             pp_label,
             control_style(
                 hovered == Some(HoverTarget::Control(ControlId::PlayPause)),
                 player.status() == PlaybackStatus::Playing,
+                &state.theme,
             ),
         ));
-        top_spans.push(Span::raw(" "));
+        top_spans.push(Span::raw("  "));
         top_spans.push(Span::styled(
             next_label,
-            control_style(hovered == Some(HoverTarget::Control(ControlId::Next)), false),
+            control_style(hovered == Some(HoverTarget::Control(ControlId::Next)), false, &state.theme),
         ));
-        top_spans.push(Span::raw("  "));
+        top_spans.push(Span::raw("   "));
         top_spans.push(Span::styled(
             shf_label,
             control_style(
                 hovered == Some(HoverTarget::Control(ControlId::Shuffle)),
                 player.queue().shuffle(),
+                &state.theme,
             ),
         ));
-        top_spans.push(Span::raw(" "));
+        top_spans.push(Span::raw("  "));
         top_spans.push(Span::styled(
             rpt_label,
             control_style(
                 hovered == Some(HoverTarget::Control(ControlId::Repeat)),
                 player.queue().repeat() != RepeatMode::Off,
+                &state.theme,
             ),
         ));
         if show_vol_bar {
             let vol_hovered = hovered == Some(HoverTarget::VolumeBar);
-            top_spans.push(Span::raw("  "));
+            top_spans.push(Span::raw("   "));
             top_spans.push(Span::styled(
                 vol_bar_text,
                 Style::default()
-                    .fg(if vol_hovered { ACCENT } else { ACTIVE_BADGE })
+                    .fg(if vol_hovered { state.theme.c_accent() } else { state.theme.c_tertiary() })
                     .bg(if vol_hovered {
-                        ROW_SELECTED_BG
+                        state.theme.c_selected_bg()
                     } else {
                         Color::Reset
                     }),
             ));
-            top_spans.push(Span::styled(vol_pct_text, Style::default().fg(FG_MUTED)));
+            top_spans.push(Span::styled(vol_pct_text, Style::default().fg(state.theme.c_ink_muted())));
         }
     }
 
     frame.render_widget(Paragraph::new(Line::from(top_spans)), rows[0]);
 
-    // Progress line.
     if inner.height >= 2 {
         let pos = player.position();
         let dur = {
@@ -725,94 +1699,137 @@ fn render_now_playing_bar(
         state.layout.progress_bar = prog_cols[1];
 
         frame.render_widget(
-            Paragraph::new(format_time(pos)).style(Style::default().fg(FG_MUTED)),
+            Paragraph::new(format_time(pos)).style(Style::default().fg(state.theme.c_ink_soft())),
             prog_cols[0],
         );
         let prog_hovered = hovered == Some(HoverTarget::ProgressBar);
-        let gauge = LineGauge::default()
-            .filled_style(
+        let bar_w = prog_cols[1].width as usize;
+        let bar_line = if dur > 0.0 && bar_w >= 2 {
+            let dot_pos = ((bar_w - 1) as f64 * ratio).round() as usize;
+            let dot_pos = dot_pos.min(bar_w - 1);
+            let filled_len = dot_pos;
+            let rest_len = bar_w.saturating_sub(dot_pos + 1);
+            let dot_style = if prog_hovered {
                 Style::default()
-                    .fg(ACCENT)
-                    .add_modifier(if prog_hovered {
-                        Modifier::BOLD
-                    } else {
-                        Modifier::empty()
-                    }),
-            )
-            .unfilled_style(Style::default().fg(if prog_hovered {
-                FG_MUTED
+                    .fg(state.theme.c_accent())
+                    .add_modifier(Modifier::BOLD)
             } else {
-                BORDER_DIM
-            }))
-            .ratio(ratio)
-            .label("");
-        frame.render_widget(gauge, prog_cols[1]);
+                Style::default().fg(state.theme.c_ink_primary())
+            };
+            Line::from(vec![
+                Span::styled(
+                    "━".repeat(filled_len),
+                    Style::default()
+                        .fg(state.theme.c_accent())
+                        .add_modifier(if prog_hovered {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
+                Span::styled("●", dot_style),
+                Span::styled(
+                    "─".repeat(rest_len),
+                    Style::default().fg(if prog_hovered {
+                        state.theme.c_ink_muted()
+                    } else {
+                        state.theme.c_border()
+                    }),
+                ),
+            ])
+        } else {
+            let filled = ((bar_w as f64) * ratio).round() as usize;
+            let filled = filled.min(bar_w);
+            Line::from(vec![
+                Span::styled(
+                    "━".repeat(filled),
+                    Style::default()
+                        .fg(state.theme.c_accent())
+                        .add_modifier(if prog_hovered {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
+                Span::styled(
+                    "─".repeat(bar_w.saturating_sub(filled)),
+                    Style::default().fg(if prog_hovered {
+                        state.theme.c_ink_muted()
+                    } else {
+                        state.theme.c_border()
+                    }),
+                ),
+            ])
+        };
+        frame.render_widget(Paragraph::new(bar_line), prog_cols[1]);
         frame.render_widget(
             Paragraph::new(format_time(dur))
                 .alignment(Alignment::Right)
-                .style(Style::default().fg(FG_MUTED)),
+                .style(Style::default().fg(state.theme.c_ink_muted())),
             prog_cols[2],
         );
     }
-
-    // Hints / transient message line.
-    if inner.height >= 3 {
-        let footer = match &state.status_message {
-            Some(msg) => Line::from(Span::styled(msg.as_str(), Style::default().fg(ACCENT))),
-            None => Line::from(Span::styled(
-                "Space:play  h/l:seek  n/p:track  +/-:vol  s:shf  r:rpt  /:search  Tab:pane  ?:help  q:quit",
-                Style::default().fg(FG_MUTED),
-            )),
-        };
-        frame.render_widget(Paragraph::new(footer), rows[2]);
-    }
 }
 
-fn render_help_overlay(frame: &mut Frame, area: Rect) {
-    let popup_w = 52u16.min(area.width.saturating_sub(4));
-    let popup_h = 18u16.min(area.height.saturating_sub(4));
+fn render_help_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) {
+    let popup_w = 54u16.min(area.width.saturating_sub(4));
+    let popup_h = 22u16.min(area.height.saturating_sub(4));
     let x = area.x + (area.width.saturating_sub(popup_w)) / 2;
     let y = area.y + (area.height.saturating_sub(popup_h)) / 2;
     let rect = Rect::new(x, y, popup_w, popup_h);
+    state.layout.overlay_rect = rect;
 
     frame.render_widget(Clear, rect);
 
     let bindings = [
-        ("j / k, ↑ / ↓", "Move selection"),
-        ("g / G", "Jump to top / bottom"),
-        ("Tab", "Switch Library / Queue"),
-        ("Enter / 2xClick", "Play selected track"),
-        ("Space", "Play / pause"),
-        ("x", "Stop playback"),
-        ("h / l, ← / →", "Seek -5s / +5s"),
-        ("n / p, > / <", "Next / previous track"),
-        ("+ / -", "Volume up / down"),
-        ("[ / ]", "Playback rate down / up"),
-        ("s / r", "Toggle shuffle / cycle repeat"),
-        ("a / d", "Add to queue / remove from queue"),
-        ("J / K, Drag", "Reorder queue items"),
-        ("/", "Fuzzy search library"),
-        ("P", "Playlists (save/load/del)"),
-        ("Esc", "Close search / overlay"),
-        ("? / q", "Toggle help / quit"),
+        ("j / k, ↑ / ↓", "move selection"),
+        ("g / G", "jump to top / bottom"),
+        ("Q / Tab", "toggle queue"),
+        ("v / V", "toggle visualizer / fps"),
+        ("Enter / 2xClick", "play selected track"),
+        ("Space", "play / pause"),
+        ("x", "stop playback"),
+        ("h / l, ← / →", "seek -5s / +5s"),
+        ("n / p, > / <", "next / previous track"),
+        ("+ / -", "volume up / down"),
+        ("[ / ]", "playback rate down / up"),
+        ("s / r", "toggle shuffle / cycle repeat"),
+        ("a / d", "add / remove from queue"),
+        ("J / K, Drag", "reorder queue items"),
+        ("/", "fuzzy search library"),
+        ("o", "browse folder (/ to filter)"),
+        ("P", "playlists (save/load/del)"),
+        ("t", "themes & custom colors"),
+        ("H", "return to home screen"),
+        ("? / Esc / q", "help / close / quit"),
     ];
 
     let lines: Vec<Line> = bindings
         .iter()
         .map(|(k, desc)| {
             Line::from(vec![
-                Span::styled(format!("  {k:<16}"), Style::default().fg(ACCENT)),
-                Span::styled(*desc, Style::default().fg(FG_PRIMARY)),
+                Span::styled(format!("  {k:<16}"), Style::default().fg(state.theme.c_accent())),
+                Span::styled(
+                    *desc,
+                    Style::default()
+                        .fg(state.theme.c_ink_primary())
+                        .add_modifier(Modifier::ITALIC),
+                ),
             ])
         })
         .collect();
 
     let popup = Paragraph::new(lines).block(
         Block::default()
-            .title(Span::styled(" Keys ", Style::default().fg(ACCENT)))
+            .title(Span::styled(
+                " keys ",
+                Style::default()
+                    .fg(state.theme.c_accent())
+                    .add_modifier(Modifier::ITALIC),
+            ))
             .borders(Borders::ALL)
-            .border_type(BorderType::Plain)
-            .border_style(Style::default().fg(ACCENT)),
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(state.theme.c_accent())),
     );
     frame.render_widget(popup, rect);
 }
@@ -823,14 +1840,21 @@ fn render_playlists_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) 
     let x = area.x + (area.width.saturating_sub(popup_w)) / 2;
     let y = area.y + (area.height.saturating_sub(popup_h)) / 2;
     let rect = Rect::new(x, y, popup_w, popup_h);
+    state.layout.overlay_rect = rect;
 
     frame.render_widget(Clear, rect);
 
     let outer = Block::default()
-        .title(Span::styled(" Playlists ", Style::default().fg(ACCENT)))
+        .title(Span::styled(
+            " playlists ",
+            Style::default()
+                .fg(state.theme.c_accent())
+                .add_modifier(Modifier::ITALIC),
+        ))
         .borders(Borders::ALL)
-        .border_type(BorderType::Plain)
-        .border_style(Style::default().fg(ACCENT));
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(state.theme.c_accent()))
+        .padding(Padding::horizontal(1));
     let inner = outer.inner(rect);
     frame.render_widget(outer, rect);
 
@@ -842,7 +1866,11 @@ fn render_playlists_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints(if creating {
-            vec![Constraint::Min(1), Constraint::Length(1), Constraint::Length(1)]
+            vec![
+                Constraint::Min(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+            ]
         } else {
             vec![Constraint::Min(1), Constraint::Length(1)]
         })
@@ -850,8 +1878,10 @@ fn render_playlists_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) 
 
     let items: Vec<ListItem> = if state.playlists.is_empty() {
         vec![ListItem::new(Line::from(Span::styled(
-            "  (no saved playlists)",
-            Style::default().fg(FG_MUTED),
+            "(no saved playlists)",
+            Style::default()
+                .fg(state.theme.c_ink_muted())
+                .add_modifier(Modifier::ITALIC),
         )))]
     } else {
         state
@@ -860,12 +1890,19 @@ fn render_playlists_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) 
             .map(|pl| {
                 let is_active = state.active_playlist.as_deref() == Some(pl.name.as_str());
                 let marker = if is_active { "▸ " } else { "  " };
-                let count = format!("{} track{}", pl.tracks.len(), if pl.tracks.len() == 1 { "" } else { "s" });
-                let fg = if is_active { ACCENT } else { FG_PRIMARY };
+                let count = format!(
+                    "{} track{}",
+                    pl.tracks.len(),
+                    if pl.tracks.len() == 1 { "" } else { "s" }
+                );
+                let fg = if is_active { state.theme.c_accent() } else { state.theme.c_ink_primary() };
                 ListItem::new(Line::from(vec![
-                    Span::styled(marker, Style::default().fg(ACCENT)),
-                    Span::styled(&pl.name, Style::default().fg(fg)),
-                    Span::styled(format!("  ({count})"), Style::default().fg(FG_MUTED)),
+                    Span::styled(marker, Style::default().fg(state.theme.c_accent())),
+                    Span::styled(
+                        &pl.name,
+                        Style::default().fg(fg).add_modifier(Modifier::ITALIC),
+                    ),
+                    Span::styled(format!("  ({count})"), Style::default().fg(state.theme.c_ink_muted())),
                 ]))
             })
             .collect()
@@ -873,28 +1910,324 @@ fn render_playlists_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) 
 
     let list = List::new(items).highlight_style(
         Style::default()
-            .bg(ROW_SELECTED_BG)
+            .bg(state.theme.c_selected_bg())
             .add_modifier(Modifier::BOLD),
     );
+    state.layout.overlay_list_inner = chunks[0];
     frame.render_stateful_widget(list, chunks[0], &mut state.playlist_state);
 
     if creating {
         let prompt = Paragraph::new(Line::from(vec![
-            Span::styled(" New: ", Style::default().fg(ACCENT)),
-            Span::styled(format!("{}_", state.playlist_name_input), Style::default().fg(FG_PRIMARY)),
+            Span::styled(
+                "new: ",
+                Style::default().fg(state.theme.c_accent()).add_modifier(Modifier::ITALIC),
+            ),
+            Span::styled(
+                format!("{}_", state.playlist_name_input),
+                Style::default()
+                    .fg(state.theme.c_ink_primary())
+                    .add_modifier(Modifier::ITALIC),
+            ),
         ]));
         frame.render_widget(prompt, chunks[1]);
         let hint = Paragraph::new(Line::from(Span::styled(
-            " Enter:save  Esc:cancel",
-            Style::default().fg(FG_MUTED),
+            "enter save  ·  esc cancel",
+            Style::default()
+                .fg(state.theme.c_ink_muted())
+                .add_modifier(Modifier::ITALIC),
         )));
         frame.render_widget(hint, chunks[2]);
     } else {
         let hint = Paragraph::new(Line::from(Span::styled(
-            " Enter:load  c:new  w:save  d:del  Esc:close",
-            Style::default().fg(FG_MUTED),
+            "enter load  ·  c new  ·  w save  ·  d del",
+            Style::default()
+                .fg(state.theme.c_ink_muted())
+                .add_modifier(Modifier::ITALIC),
         )));
         frame.render_widget(hint, chunks[1]);
+    }
+}
+
+fn render_browser_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) {
+    let popup_w = 64u16.min(area.width.saturating_sub(4));
+    let popup_h = 22u16.min(area.height.saturating_sub(4));
+    let x = area.x + (area.width.saturating_sub(popup_w)) / 2;
+    let y = area.y + (area.height.saturating_sub(popup_h)) / 2;
+    let rect = Rect::new(x, y, popup_w, popup_h);
+    state.layout.overlay_rect = rect;
+
+    frame.render_widget(Clear, rect);
+
+    let dir_str = state.browser_dir.to_string_lossy();
+    let title = format!(
+        " {} ",
+        truncate_display_width(&dir_str, popup_w.saturating_sub(6) as usize)
+    );
+    let outer = Block::default()
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(state.theme.c_accent())
+                .add_modifier(Modifier::ITALIC),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(state.theme.c_accent()))
+        .padding(Padding::horizontal(1));
+    let inner = outer.inner(rect);
+    frame.render_widget(outer, rect);
+
+    if inner.height < 4 {
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+        ])
+        .split(inner);
+
+    // Inline search bar at the top of the folder picker.
+    let searching = state.mode == InputMode::BrowseSearch;
+    let search_line = if searching || !state.browser_query.is_empty() {
+        let cursor = if searching { "_" } else { "" };
+        Line::from(vec![
+            Span::styled("/ ", Style::default().fg(state.theme.c_accent())),
+            Span::styled(
+                format!("{}{cursor}", state.browser_query),
+                Style::default()
+                    .fg(state.theme.c_ink_primary())
+                    .add_modifier(Modifier::ITALIC),
+            ),
+        ])
+    } else {
+        Line::from(Span::styled(
+            "/ search folders...",
+            Style::default()
+                .fg(state.theme.c_ink_muted())
+                .add_modifier(Modifier::ITALIC),
+        ))
+    };
+    frame.render_widget(Paragraph::new(search_line), chunks[0]);
+    state.layout.overlay_search_bar = chunks[0];
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            "─".repeat(chunks[1].width as usize),
+            Style::default().fg(state.theme.c_border()),
+        )),
+        chunks[1],
+    );
+
+    let items: Vec<ListItem> = if state.browser_filtered.is_empty() {
+        vec![ListItem::new(Line::from(Span::styled(
+            "  no matches",
+            Style::default()
+                .fg(state.theme.c_ink_muted())
+                .add_modifier(Modifier::ITALIC),
+        )))]
+    } else {
+        state
+            .browser_filtered
+            .iter()
+            .filter_map(|&idx| state.browser_entries.get(idx))
+            .map(|entry| match entry.kind {
+                BrowserEntryKind::OpenCurrent => ListItem::new(Line::from(vec![
+                    Span::styled("  ✓ ", Style::default().fg(state.theme.c_tertiary())),
+                    Span::styled(
+                        entry.name.as_str(),
+                        Style::default()
+                            .fg(state.theme.c_tertiary())
+                            .add_modifier(Modifier::ITALIC),
+                    ),
+                ])),
+                BrowserEntryKind::Parent | BrowserEntryKind::SubDir => {
+                    ListItem::new(Line::from(vec![
+                        Span::styled("  ▸ ", Style::default().fg(state.theme.c_accent())),
+                        Span::styled(
+                            format!("{}/", entry.name),
+                            Style::default().fg(state.theme.c_ink_primary()),
+                        ),
+                    ]))
+                }
+            })
+            .collect()
+    };
+
+    let list = List::new(items).highlight_style(
+        Style::default()
+            .bg(state.theme.c_selected_bg())
+            .add_modifier(Modifier::BOLD),
+    );
+    state.layout.overlay_list_inner = chunks[2];
+    frame.render_stateful_widget(list, chunks[2], &mut state.browser_state);
+}
+
+
+fn render_themes_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) {
+    let popup_w = 56u16.min(area.width.saturating_sub(4));
+    let popup_h = 20u16.min(area.height.saturating_sub(4));
+    let x = area.x + (area.width.saturating_sub(popup_w)) / 2;
+    let y = area.y + (area.height.saturating_sub(popup_h)) / 2;
+    let rect = Rect::new(x, y, popup_w, popup_h);
+    state.layout.overlay_rect = rect;
+
+    frame.render_widget(Clear, rect);
+
+    let customizing = matches!(state.mode, InputMode::ThemeCustom | InputMode::ThemeHexEdit);
+    let title = if customizing {
+        format!(" customize · {} ", state.theme.name)
+    } else {
+        " themes ".to_string()
+    };
+    let outer = Block::default()
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(state.theme.c_accent())
+                .add_modifier(Modifier::ITALIC),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(state.theme.c_accent()))
+        .padding(Padding::horizontal(1));
+    let inner = outer.inner(rect);
+    frame.render_widget(outer, rect);
+
+    if inner.height < 4 {
+        return;
+    }
+
+    let editing_hex = state.mode == InputMode::ThemeHexEdit;
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(if editing_hex {
+            vec![
+                Constraint::Min(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+            ]
+        } else {
+            vec![Constraint::Min(1), Constraint::Length(1)]
+        })
+        .split(inner);
+
+    state.layout.overlay_list_inner = chunks[0];
+
+    if customizing {
+        let items: Vec<ListItem> = THEME_SLOTS
+            .iter()
+            .enumerate()
+            .map(|(idx, slot_name)| {
+                let rgb = state.theme.slot_rgb(idx);
+                let hex = format_hex(rgb);
+                ListItem::new(Line::from(vec![
+                    Span::styled(
+                        format!("  {slot_name:<14}"),
+                        Style::default()
+                            .fg(state.theme.c_ink_primary())
+                            .add_modifier(Modifier::ITALIC),
+                    ),
+                    Span::styled("████", Style::default().fg(Color::Rgb(rgb.0, rgb.1, rgb.2))),
+                    Span::styled(
+                        format!("  {hex}"),
+                        Style::default().fg(state.theme.c_ink_muted()),
+                    ),
+                ]))
+            })
+            .collect();
+        let list = List::new(items).highlight_style(
+            Style::default()
+                .bg(state.theme.c_selected_bg())
+                .add_modifier(Modifier::BOLD),
+        );
+        frame.render_stateful_widget(list, chunks[0], &mut state.theme_slot_state);
+
+        if editing_hex {
+            let prompt = Paragraph::new(Line::from(vec![
+                Span::styled(
+                    "hex: #",
+                    Style::default()
+                        .fg(state.theme.c_accent())
+                        .add_modifier(Modifier::ITALIC),
+                ),
+                Span::styled(
+                    format!("{}_", state.theme_hex_input),
+                    Style::default()
+                        .fg(state.theme.c_ink_primary())
+                        .add_modifier(Modifier::ITALIC),
+                ),
+            ]));
+            frame.render_widget(prompt, chunks[1]);
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    "enter apply  ·  esc cancel",
+                    Style::default()
+                        .fg(state.theme.c_ink_muted())
+                        .add_modifier(Modifier::ITALIC),
+                )),
+                chunks[2],
+            );
+        } else {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    "←→ hue  ·  +/- light  ·  enter hex  ·  esc done",
+                    Style::default()
+                        .fg(state.theme.c_ink_muted())
+                        .add_modifier(Modifier::ITALIC),
+                )),
+                chunks[1],
+            );
+        }
+    } else {
+        let items: Vec<ListItem> = state
+            .theme_presets
+            .iter()
+            .map(|preset| {
+                let is_active = state.theme.name == preset.name;
+                let marker = if is_active { "▸ " } else { "  " };
+                let name_w = 24usize;
+                let name_padded = format!("{:<name_w$}", truncate_display_width(&preset.name, name_w));
+                ListItem::new(Line::from(vec![
+                    Span::styled(marker, Style::default().fg(state.theme.c_accent())),
+                    Span::styled(
+                        name_padded,
+                        Style::default()
+                            .fg(if is_active {
+                                state.theme.c_accent()
+                            } else {
+                                state.theme.c_ink_primary()
+                            })
+                            .add_modifier(Modifier::ITALIC),
+                    ),
+                    Span::styled("██", Style::default().fg(preset.c_accent())),
+                    Span::raw(" "),
+                    Span::styled("██", Style::default().fg(preset.c_secondary())),
+                    Span::raw(" "),
+                    Span::styled("██", Style::default().fg(preset.c_tertiary())),
+                    Span::raw(" "),
+                    Span::styled("██", Style::default().fg(preset.c_ink_primary())),
+                ]))
+            })
+            .collect();
+        let list = List::new(items).highlight_style(
+            Style::default()
+                .bg(state.theme.c_selected_bg())
+                .add_modifier(Modifier::BOLD),
+        );
+        frame.render_stateful_widget(list, chunks[0], &mut state.theme_state);
+
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                "enter apply  ·  c customize  ·  esc cancel",
+                Style::default()
+                    .fg(state.theme.c_ink_muted())
+                    .add_modifier(Modifier::ITALIC),
+            )),
+            chunks[1],
+        );
     }
 }
 
@@ -904,7 +2237,6 @@ mod tests {
     use crate::library::Track;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
-    use std::path::PathBuf;
 
     fn sample_library() -> Library {
         let mut lib = Library::default();
@@ -938,6 +2270,17 @@ mod tests {
     }
 
     #[test]
+    fn ansi_logo_strips_sgr_codes_and_preserves_colors() {
+        for &raw in WORDMARK_ANSI {
+            let line = parse_ansi_logo_line(raw, &Theme::default());
+            assert!(!line.spans.is_empty());
+            let joined: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            assert!(!joined.contains("[0;"));
+            assert!(!joined.contains("[0m"));
+        }
+    }
+
+    #[test]
     fn ui_state_filters_and_clamps_selection() {
         let lib = sample_library();
         let mut state = UiState::new(lib.len(), lib.len());
@@ -955,31 +2298,123 @@ mod tests {
     }
 
     #[test]
-    fn render_smoke_wide_narrow_search_and_help() -> anyhow::Result<()> {
+    fn status_message_holds_fades_and_expires() {
+        let mut state = UiState::new(0, 0);
+        state.status_message = Some(("viz 60 fps".to_string(), Instant::now()));
+        assert_eq!(state.status_display(), Some(("viz 60 fps", state.theme.c_accent())));
+        assert!(!state.tick_status());
+
+        state.status_message = Some((
+            "viz 60 fps".to_string(),
+            Instant::now() - Duration::from_millis(5500),
+        ));
+        let faded = state.status_display();
+        assert!(faded.is_some());
+        assert_ne!(faded.map(|(_, c)| c), Some(state.theme.c_accent()));
+        assert!(state.tick_status());
+
+        state.status_message = Some((
+            "viz 60 fps".to_string(),
+            Instant::now() - Duration::from_millis(6300),
+        ));
+        assert_eq!(state.status_display(), None);
+        assert!(state.tick_status());
+        assert!(state.status_message.is_none());
+    }
+
+    #[test]
+    fn browser_fuzzy_filter_works_and_hides_parent_when_searching() {
+        let mut state = UiState::new(0, 0);
+        state.browser_entries = vec![
+            BrowserEntry {
+                name: "open this folder".to_string(),
+                path: PathBuf::from("/home"),
+                kind: BrowserEntryKind::OpenCurrent,
+            },
+            BrowserEntry {
+                name: "..".to_string(),
+                path: PathBuf::from("/"),
+                kind: BrowserEntryKind::Parent,
+            },
+            BrowserEntry {
+                name: "Music".to_string(),
+                path: PathBuf::from("/home/Music"),
+                kind: BrowserEntryKind::SubDir,
+            },
+            BrowserEntry {
+                name: "Downloads".to_string(),
+                path: PathBuf::from("/home/Downloads"),
+                kind: BrowserEntryKind::SubDir,
+            },
+        ];
+        state.update_browser_filter();
+        assert_eq!(state.browser_filtered.len(), 4);
+
+        state.browser_query = "mus".to_string();
+        state.update_browser_filter();
+        assert_eq!(
+            state.selected_browser_entry().map(|e| e.name.as_str()),
+            Some("Music")
+        );
+    }
+
+    #[test]
+    fn scroll_keeps_selection_inside_viewport() {
+        let mut state = UiState::new(30, 0);
+        state.layout.library_list_inner = Rect::new(0, 0, 40, 10);
+        state.library_state.select(Some(0));
+
+        state.scroll_library(5);
+        assert_eq!(state.library_state.offset(), 5);
+        assert_eq!(state.library_state.selected(), Some(5));
+
+        state.scroll_library(-2);
+        assert_eq!(state.library_state.offset(), 3);
+        assert_eq!(state.library_state.selected(), Some(5));
+    }
+
+    #[test]
+    fn render_smoke_all_screens_and_overlays() -> anyhow::Result<()> {
         let lib = sample_library();
         let mut player = Player::new()?;
         for p in lib.paths() {
             player.queue_mut().add(p);
         }
         let mut state = UiState::new(lib.len(), player.queue().len());
+        state.home_items = vec![HomeItem::Browse, HomeItem::Playlists, HomeItem::Quit];
+        state.source_label = "music".to_string();
 
-        for (w, h, mode) in [
-            (100, 30, InputMode::Normal),
-            (60, 18, InputMode::Normal),
-            (90, 24, InputMode::Search),
-            (90, 24, InputMode::Help),
+        state.viz_bars = vec![0.1, 0.5, 0.9, 0.3, 0.7, 0.2];
+        for (w, h, screen, show_q, show_v, mode) in [
+            (100, 30, Screen::Home, false, false, InputMode::Normal),
+            (40, 14, Screen::Home, false, false, InputMode::Normal),
+            (100, 30, Screen::Player, false, false, InputMode::Normal),
+            (100, 30, Screen::Player, false, true, InputMode::Normal),
+            (100, 30, Screen::Player, true, true, InputMode::Normal),
+            (60, 18, Screen::Player, true, false, InputMode::Normal),
+            (90, 24, Screen::Player, false, false, InputMode::Search),
+            (90, 24, Screen::Player, false, false, InputMode::Help),
+            (90, 24, Screen::Player, false, false, InputMode::Playlists),
+            (90, 24, Screen::Home, false, false, InputMode::Browse),
+            (90, 24, Screen::Home, false, false, InputMode::BrowseSearch),
+            (90, 24, Screen::Home, false, false, InputMode::Themes),
+            (90, 24, Screen::Home, false, false, InputMode::ThemeCustom),
         ] {
+            state.screen = screen;
+            state.show_queue = show_q;
+            state.show_visualizer = show_v;
             state.mode = mode;
-            if mode == InputMode::Search {
-                state.search_query = "dawn".to_string();
-                state.update_filter(&lib);
-            } else {
-                state.search_query.clear();
-                state.update_filter(&lib);
-            }
             let backend = TestBackend::new(w, h);
             let mut terminal = Terminal::new(backend)?;
             terminal.draw(|f| render(f, &mut state, &player, &lib))?;
+            if matches!(mode, InputMode::Browse | InputMode::BrowseSearch) {
+                assert!(state.layout.overlay_rect.width > 0);
+                assert!(state.layout.overlay_list_inner.height > 0);
+                assert!(state.layout.overlay_search_bar.width > 0);
+            } else if mode == InputMode::Playlists {
+                assert!(state.layout.overlay_rect.width > 0);
+                assert!(state.layout.overlay_list_inner.height > 0);
+            }
         }
         Ok(())
     }

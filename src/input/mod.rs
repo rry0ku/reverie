@@ -15,6 +15,11 @@ pub enum InputMode {
     Help,
     Playlists,
     PlaylistCreate,
+    Browse,
+    BrowseSearch,
+    Themes,
+    ThemeCustom,
+    ThemeHexEdit,
 }
 
 /// High-level user actions produced by keyboard input.
@@ -58,6 +63,29 @@ pub enum Action {
     PlaylistNameChar(char),
     PlaylistNameBackspace,
     PlaylistNameConfirm,
+    OpenBrowser,
+    GoHome,
+    ToggleQueue,
+    ToggleVisualizer,
+    CycleVisualizerFps,
+    BrowserEnter,
+    BrowserUpDir,
+    BrowserSelectCurrentDir,
+    BrowseSearchOpen,
+    BrowseSearchChar(char),
+    BrowseSearchBackspace,
+    BrowseSearchConfirm,
+    OpenThemes,
+    ThemeApply,
+    ThemeCustomize,
+    ThemeHueLeft,
+    ThemeHueRight,
+    ThemeDarken,
+    ThemeBrighten,
+    ThemeEditHex,
+    ThemeHexChar(char),
+    ThemeHexBackspace,
+    ThemeHexConfirm,
     ToggleHelp,
     None,
 }
@@ -97,6 +125,10 @@ pub fn map_key_event(key: KeyEvent, mode: InputMode) -> Action {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('P') => Action::CloseOverlay,
             KeyCode::Char('j') | KeyCode::Down => Action::MoveDown,
             KeyCode::Char('k') | KeyCode::Up => Action::MoveUp,
+            KeyCode::PageDown => Action::PageDown,
+            KeyCode::PageUp => Action::PageUp,
+            KeyCode::Char('g') | KeyCode::Home => Action::GoTop,
+            KeyCode::Char('G') | KeyCode::End => Action::GoBottom,
             KeyCode::Enter => Action::PlaylistLoad,
             KeyCode::Char('c') | KeyCode::Char('n') => Action::PlaylistNew,
             KeyCode::Char('w') | KeyCode::Char('s') => Action::PlaylistOverwrite,
@@ -112,6 +144,69 @@ pub fn map_key_event(key: KeyEvent, mode: InputMode) -> Action {
                     && !key.modifiers.contains(KeyModifiers::ALT) =>
             {
                 Action::PlaylistNameChar(c)
+            }
+            _ => Action::None,
+        },
+        InputMode::Browse => match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => Action::CloseOverlay,
+            KeyCode::Char('/') => Action::BrowseSearchOpen,
+            KeyCode::Char('j') | KeyCode::Down => Action::MoveDown,
+            KeyCode::Char('k') | KeyCode::Up => Action::MoveUp,
+            KeyCode::PageDown => Action::PageDown,
+            KeyCode::PageUp => Action::PageUp,
+            KeyCode::Char('g') | KeyCode::Home => Action::GoTop,
+            KeyCode::Char('G') | KeyCode::End => Action::GoBottom,
+            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => Action::BrowserEnter,
+            KeyCode::Backspace | KeyCode::Char('h') | KeyCode::Left => Action::BrowserUpDir,
+            KeyCode::Char(' ') | KeyCode::Char('o') => Action::BrowserSelectCurrentDir,
+            _ => Action::None,
+        },
+        InputMode::BrowseSearch => match key.code {
+            KeyCode::Esc => Action::CloseOverlay,
+            KeyCode::Enter => Action::BrowseSearchConfirm,
+            KeyCode::Backspace => Action::BrowseSearchBackspace,
+            KeyCode::Up => Action::MoveUp,
+            KeyCode::Down => Action::MoveDown,
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                Action::BrowseSearchChar(c)
+            }
+            _ => Action::None,
+        },
+        InputMode::Themes => match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('t') => Action::CloseOverlay,
+            KeyCode::Char('j') | KeyCode::Down => Action::MoveDown,
+            KeyCode::Char('k') | KeyCode::Up => Action::MoveUp,
+            KeyCode::PageDown => Action::PageDown,
+            KeyCode::PageUp => Action::PageUp,
+            KeyCode::Char('g') | KeyCode::Home => Action::GoTop,
+            KeyCode::Char('G') | KeyCode::End => Action::GoBottom,
+            KeyCode::Enter => Action::ThemeApply,
+            KeyCode::Char('c') => Action::ThemeCustomize,
+            _ => Action::None,
+        },
+        InputMode::ThemeCustom => match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('t') => Action::CloseOverlay,
+            KeyCode::Char('j') | KeyCode::Down => Action::MoveDown,
+            KeyCode::Char('k') | KeyCode::Up => Action::MoveUp,
+            KeyCode::Char('h') | KeyCode::Left => Action::ThemeHueLeft,
+            KeyCode::Char('l') | KeyCode::Right => Action::ThemeHueRight,
+            KeyCode::Char('-') => Action::ThemeDarken,
+            KeyCode::Char('+') | KeyCode::Char('=') => Action::ThemeBrighten,
+            KeyCode::Enter => Action::ThemeEditHex,
+            _ => Action::None,
+        },
+        InputMode::ThemeHexEdit => match key.code {
+            KeyCode::Esc => Action::CloseOverlay,
+            KeyCode::Enter => Action::ThemeHexConfirm,
+            KeyCode::Backspace => Action::ThemeHexBackspace,
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                Action::ThemeHexChar(c)
             }
             _ => Action::None,
         },
@@ -143,6 +238,12 @@ pub fn map_key_event(key: KeyEvent, mode: InputMode) -> Action {
             KeyCode::Char('J') => Action::MoveQueueDown,
             KeyCode::Char('/') => Action::OpenSearch,
             KeyCode::Char('P') => Action::OpenPlaylists,
+            KeyCode::Char('o') => Action::OpenBrowser,
+            KeyCode::Char('H') => Action::GoHome,
+            KeyCode::Char('Q') => Action::ToggleQueue,
+            KeyCode::Char('v') => Action::ToggleVisualizer,
+            KeyCode::Char('V') => Action::CycleVisualizerFps,
+            KeyCode::Char('t') => Action::OpenThemes,
             KeyCode::Esc => Action::CloseOverlay,
             KeyCode::Char('?') => Action::ToggleHelp,
             _ => Action::None,
@@ -234,6 +335,42 @@ mod tests {
         assert_eq!(
             map_key_event(key(KeyCode::Enter), InputMode::PlaylistCreate),
             Action::PlaylistNameConfirm
+        );
+        assert_eq!(
+            map_key_event(key(KeyCode::Char('Q')), InputMode::Normal),
+            Action::ToggleQueue
+        );
+        assert_eq!(
+            map_key_event(key(KeyCode::Char('v')), InputMode::Normal),
+            Action::ToggleVisualizer
+        );
+        assert_eq!(
+            map_key_event(key(KeyCode::Char('V')), InputMode::Normal),
+            Action::CycleVisualizerFps
+        );
+        assert_eq!(
+            map_key_event(key(KeyCode::Char('t')), InputMode::Normal),
+            Action::OpenThemes
+        );
+        assert_eq!(
+            map_key_event(key(KeyCode::Char('c')), InputMode::Themes),
+            Action::ThemeCustomize
+        );
+        assert_eq!(
+            map_key_event(key(KeyCode::Char('h')), InputMode::ThemeCustom),
+            Action::ThemeHueLeft
+        );
+        assert_eq!(
+            map_key_event(key(KeyCode::Char('/')), InputMode::Browse),
+            Action::BrowseSearchOpen
+        );
+        assert_eq!(
+            map_key_event(key(KeyCode::Char('q')), InputMode::BrowseSearch),
+            Action::BrowseSearchChar('q')
+        );
+        assert_eq!(
+            map_key_event(key(KeyCode::Enter), InputMode::BrowseSearch),
+            Action::BrowseSearchConfirm
         );
     }
 }

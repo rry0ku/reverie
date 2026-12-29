@@ -81,7 +81,14 @@ impl MouseState {
             MouseEventKind::Down(MouseButton::Left) => {
                 if matches!(
                     mode,
-                    InputMode::Help | InputMode::Playlists | InputMode::PlaylistCreate
+                    InputMode::Help
+                        | InputMode::Playlists
+                        | InputMode::PlaylistCreate
+                        | InputMode::Browse
+                        | InputMode::BrowseSearch
+                        | InputMode::Themes
+                        | InputMode::ThemeCustom
+                        | InputMode::ThemeHexEdit
                 ) {
                     self.drag = DragState::None;
                     return MouseAction::DismissOverlay;
@@ -189,7 +196,14 @@ impl MouseState {
             MouseEventKind::Moved => {
                 let next_hover = if matches!(
                     mode,
-                    InputMode::Help | InputMode::Playlists | InputMode::PlaylistCreate
+                    InputMode::Help
+                        | InputMode::Playlists
+                        | InputMode::PlaylistCreate
+                        | InputMode::Browse
+                        | InputMode::BrowseSearch
+                        | InputMode::Themes
+                        | InputMode::ThemeCustom
+                        | InputMode::ThemeHexEdit
                 ) {
                     None
                 } else {
@@ -293,6 +307,14 @@ mod tests {
 
     fn sample_layout() -> LayoutRects {
         LayoutRects {
+            header_home: Rect::default(),
+            header_viz: Rect::default(),
+            header_queue: Rect::default(),
+            header_theme: Rect::default(),
+            header_help: Rect::default(),
+            overlay_rect: Rect::default(),
+            overlay_list_inner: Rect::default(),
+            overlay_search_bar: Rect::default(),
             library_list_inner: Rect::new(1, 1, 40, 10),
             queue_list_inner: Rect::new(43, 1, 30, 10),
             progress_bar: Rect::new(7, 13, 61, 1),

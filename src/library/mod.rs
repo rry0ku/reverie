@@ -14,7 +14,7 @@ use walkdir::WalkDir;
 pub use metadata::{Track, extract_metadata, file_stat, path_to_file_url};
 pub use search::fuzzy_search_tracks;
 
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 
 const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "flac", "ogg", "oga", "opus", "m4a", "m4b", "aac", "wav", "aiff", "aif", "wma", "wv",
@@ -148,6 +148,7 @@ impl Library {
         &self.tracks
     }
 
+    #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.tracks.len()
     }
@@ -201,15 +202,15 @@ fn load_or_extract(path: &Path, cache: &mut LibraryCache, cover_dir: &Path) -> (
 fn sort_tracks(tracks: &mut [Track]) {
     tracks.sort_by(|a, b| {
         let artist_a = a
-            .album_artist
+            .artist
             .as_deref()
-            .or(a.artist.as_deref())
+            .or(a.album_artist.as_deref())
             .unwrap_or("")
             .to_lowercase();
         let artist_b = b
-            .album_artist
+            .artist
             .as_deref()
-            .or(b.artist.as_deref())
+            .or(b.album_artist.as_deref())
             .unwrap_or("")
             .to_lowercase();
         let album_a = a.album.as_deref().unwrap_or("").to_lowercase();
@@ -218,7 +219,9 @@ fn sort_tracks(tracks: &mut [Track]) {
         let title_b = b.title.to_lowercase();
 
         artist_a
-            .cmp(&artist_b)
+            .is_empty()
+            .cmp(&artist_b.is_empty())
+            .then_with(|| artist_a.cmp(&artist_b))
             .then_with(|| album_a.cmp(&album_b))
             .then_with(|| a.track_number.cmp(&b.track_number))
             .then_with(|| title_a.cmp(&title_b))

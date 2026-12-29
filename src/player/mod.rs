@@ -1,6 +1,7 @@
 //! Audio playback backend powered by libmpv2.
 
 pub mod queue;
+pub mod visualizer;
 
 use std::path::{Path, PathBuf};
 
@@ -10,6 +11,7 @@ use libmpv2::events::Event;
 use libmpv2::mpv_end_file_reason;
 
 pub use queue::{Queue, RepeatMode};
+pub use visualizer::Visualizer;
 
 /// Current transport state of the player.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,11 +37,17 @@ const MIN_RATE: f64 = 0.25;
 const MAX_RATE: f64 = 4.0;
 
 /// Wrapper around a headless `libmpv2::Mpv` instance with queue and gapless playback.
+///
+/// Playback properties are cached locally so 60 FPS UI renders never block on libmpv IPC.
 pub struct Player {
     mpv: Mpv,
     queue: Queue,
     status: PlaybackStatus,
     has_prefetched_next: bool,
+    volume: f64,
+    rate: f64,
+    position: f64,
+    duration: f64,
 }
 
 impl Player {
@@ -60,6 +68,10 @@ impl Player {
             queue: Queue::new(),
             status: PlaybackStatus::Stopped,
             has_prefetched_next: false,
+            volume: 100.0,
+            rate: 1.0,
+            position: 0.0,
+            duration: 0.0,
         })
     }
 
@@ -91,7 +103,9 @@ impl Player {
             .map_err(|err| anyhow::anyhow!("failed to unpause: {err}"))?;
 
         self.status = PlaybackStatus::Playing;
-        self.sync_gapless_next()?;
+        self.has_prefetched_next = false;
+        self.position = 0.0;
+        self.duration = 0.0;
         Ok(true)
     }
 
@@ -117,6 +131,23 @@ impl Player {
         }
         self.has_prefetched_next = false;
         Ok(())
+    }
+
+    /// Queries mpv for fresh `time-pos` and `duration` values and updates the local cache.
+    pub fn refresh_timing(&mut self) {
+        if self.status == PlaybackStatus::Stopped {
+            return;
+        }
+        if let Ok(pos) = self.mpv.get_property::<f64>("time-pos") {
+            if pos.is_finite() {
+                self.position = pos.max(0.0);
+            }
+        }
+        if let Ok(dur) = self.mpv.get_property::<f64>("duration") {
+            if dur.is_finite() && dur > 0.0 {
+                self.duration = dur;
+            }
+        }
     }
 
     pub fn play(&mut self) -> Result<()> {
@@ -156,6 +187,7 @@ impl Player {
             .map_err(|err| anyhow::anyhow!("failed to stop playback: {err}"))?;
         self.status = PlaybackStatus::Stopped;
         self.has_prefetched_next = false;
+        self.position = 0.0;
         Ok(())
     }
 
@@ -172,7 +204,7 @@ impl Player {
 
     /// Restarts the current track if past 3s, otherwise moves to the previous track.
     pub fn prev_track(&mut self) -> Result<Option<PathBuf>> {
-        if self.status != PlaybackStatus::Stopped && self.position() > 3.0 {
+        if self.status != PlaybackStatus::Stopped && self.position > 3.0 {
             self.seek_absolute(0.0)?;
             return Ok(self.queue.current_path().map(Path::to_path_buf));
         }
@@ -191,57 +223,69 @@ impl Player {
         Ok(selected)
     }
 
-    pub fn seek_relative(&self, seconds: f64) -> Result<()> {
+    pub fn seek_relative(&mut self, seconds: f64) -> Result<()> {
         let arg = seconds.to_string();
         self.mpv
             .command("seek", &[&arg, "relative"])
             .map_err(|err| anyhow::anyhow!("failed to seek by {seconds}s: {err}"))?;
+        let mut target = (self.position + seconds).max(0.0);
+        if self.duration > 0.0 {
+            target = target.min(self.duration);
+        }
+        self.position = target;
         Ok(())
     }
 
-    pub fn seek_absolute(&self, seconds: f64) -> Result<()> {
+    pub fn seek_absolute(&mut self, seconds: f64) -> Result<()> {
         let target = seconds.max(0.0);
         let arg = target.to_string();
         self.mpv
             .command("seek", &[&arg, "absolute"])
             .map_err(|err| anyhow::anyhow!("failed to seek to {target}s: {err}"))?;
+        self.position = if self.duration > 0.0 {
+            target.min(self.duration)
+        } else {
+            target
+        };
         Ok(())
     }
 
-    pub fn set_volume(&self, volume: f64) -> Result<f64> {
+    pub fn set_volume(&mut self, volume: f64) -> Result<f64> {
         let clamped = volume.clamp(MIN_VOLUME, MAX_VOLUME);
         self.mpv
             .set_property("volume", clamped)
             .map_err(|err| anyhow::anyhow!("failed to set volume to {clamped}: {err}"))?;
+        self.volume = clamped;
         Ok(clamped)
     }
 
-    pub fn adjust_volume(&self, delta: f64) -> Result<f64> {
-        self.set_volume(self.volume() + delta)
+    pub fn adjust_volume(&mut self, delta: f64) -> Result<f64> {
+        self.set_volume(self.volume + delta)
     }
 
     pub fn volume(&self) -> f64 {
-        self.mpv.get_property::<f64>("volume").unwrap_or(100.0)
+        self.volume
     }
 
-    pub fn set_rate(&self, rate: f64) -> Result<f64> {
+    pub fn set_rate(&mut self, rate: f64) -> Result<f64> {
         let clamped = rate.clamp(MIN_RATE, MAX_RATE);
         self.mpv
             .set_property("speed", clamped)
             .map_err(|err| anyhow::anyhow!("failed to set playback rate to {clamped}: {err}"))?;
+        self.rate = clamped;
         Ok(clamped)
     }
 
     pub fn rate(&self) -> f64 {
-        self.mpv.get_property::<f64>("speed").unwrap_or(1.0)
+        self.rate
     }
 
     pub fn position(&self) -> f64 {
-        self.mpv.get_property::<f64>("time-pos").unwrap_or(0.0)
+        self.position
     }
 
     pub fn duration(&self) -> f64 {
-        self.mpv.get_property::<f64>("duration").unwrap_or(0.0)
+        self.duration
     }
 
     pub fn add_to_queue(&mut self, path: PathBuf) -> Result<()> {
@@ -302,42 +346,55 @@ impl Player {
         Ok(())
     }
 
-    /// Polls libmpv for up to `timeout_secs` and translates lifecycle events.
+    /// Drains ignored internal mpv events so the event queue never backs up,
+    /// returning the next high-level [`PlayerEvent`].
     pub fn poll_event(&mut self, timeout_secs: f64) -> Result<Option<PlayerEvent>> {
-        match self.mpv.wait_event(timeout_secs) {
-            Some(Ok(Event::FileLoaded)) => {
-                if self.status == PlaybackStatus::Playing {
-                    self.sync_gapless_next()?;
-                }
-                Ok(Some(PlayerEvent::FileLoaded))
-            }
-            Some(Ok(Event::EndFile(reason))) => match reason {
-                mpv_end_file_reason::Error => {
-                    Ok(Some(PlayerEvent::PlaybackError("playback error".to_string())))
-                }
-                mpv_end_file_reason::Eof => {
-                    if self.has_prefetched_next {
-                        if let Some(next) = self.queue.next_track(true).map(Path::to_path_buf) {
-                            return Ok(Some(PlayerEvent::TrackAdvanced(next)));
-                        }
+        for attempt in 0..64 {
+            let wait = if attempt == 0 { timeout_secs } else { 0.0 };
+            match self.mpv.wait_event(wait) {
+                Some(Ok(Event::FileLoaded)) => {
+                    self.refresh_timing();
+                    if self.status == PlaybackStatus::Playing {
+                        let _ = self.sync_gapless_next();
                     }
+                    return Ok(Some(PlayerEvent::FileLoaded));
+                }
+                Some(Ok(Event::EndFile(reason))) => match reason {
+                    mpv_end_file_reason::Error => {
+                        self.has_prefetched_next = false;
+                        self.status = PlaybackStatus::Stopped;
+                        return Ok(Some(PlayerEvent::PlaybackError(
+                            "playback error".to_string(),
+                        )));
+                    }
+                    mpv_end_file_reason::Eof => {
+                        if self.has_prefetched_next {
+                            if let Some(next) = self.queue.next_track(true).map(Path::to_path_buf) {
+                                self.position = 0.0;
+                                self.duration = 0.0;
+                                return Ok(Some(PlayerEvent::TrackAdvanced(next)));
+                            }
+                        }
+                        self.status = PlaybackStatus::Stopped;
+                        self.has_prefetched_next = false;
+                        return Ok(Some(PlayerEvent::QueueEnded));
+                    }
+                    mpv_end_file_reason::Stop
+                    | mpv_end_file_reason::Quit
+                    | mpv_end_file_reason::Redirect
+                    | _ => continue,
+                },
+                Some(Ok(Event::Shutdown)) => {
                     self.status = PlaybackStatus::Stopped;
                     self.has_prefetched_next = false;
-                    Ok(Some(PlayerEvent::QueueEnded))
+                    return Ok(Some(PlayerEvent::Shutdown));
                 }
-                mpv_end_file_reason::Stop
-                | mpv_end_file_reason::Quit
-                | mpv_end_file_reason::Redirect
-                | _ => Ok(None),
-            },
-            Some(Ok(Event::Shutdown)) => {
-                self.status = PlaybackStatus::Stopped;
-                self.has_prefetched_next = false;
-                Ok(Some(PlayerEvent::Shutdown))
+                Some(Ok(_)) => continue,
+                None => return Ok(None),
+                Some(Err(err)) => bail!("mpv event error: {err}"),
             }
-            Some(Ok(_)) | None => Ok(None),
-            Some(Err(err)) => bail!("mpv event error: {err}"),
         }
+        Ok(None)
     }
 
     #[cfg(test)]
@@ -364,7 +421,7 @@ mod tests {
 
     #[test]
     fn clamps_volume_bounds() -> Result<()> {
-        let player = Player::new()?;
+        let mut player = Player::new()?;
         assert_eq!(player.set_volume(150.0)?, 100.0);
         assert_eq!(player.volume(), 100.0);
         assert_eq!(player.set_volume(-20.0)?, 0.0);
@@ -376,7 +433,7 @@ mod tests {
 
     #[test]
     fn clamps_rate_bounds() -> Result<()> {
-        let player = Player::new()?;
+        let mut player = Player::new()?;
         assert_eq!(player.set_rate(10.0)?, 4.0);
         assert_eq!(player.rate(), 4.0);
         assert_eq!(player.set_rate(0.1)?, 0.25);

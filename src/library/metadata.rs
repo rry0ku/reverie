@@ -49,6 +49,7 @@ impl Track {
         self.cover_art_path.as_deref().map(path_to_file_url)
     }
 
+    #[allow(dead_code)]
     pub fn format_label(&self) -> String {
         match &self.artist {
             Some(artist) if !artist.is_empty() => format!("{artist} - {}", self.title),
@@ -157,6 +158,129 @@ fn cache_cover_art(
     Some(dest)
 }
 
+fn looks_like_youtube_id(id: &str) -> bool {
+    if id.len() != 11
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return false;
+    }
+    let has_digit = id.bytes().any(|b| b.is_ascii_digit());
+    let has_upper = id.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = id.bytes().any(|b| b.is_ascii_lowercase());
+    let has_dash_or_underscore = id.bytes().any(|b| b == b'-' || b == b'_');
+    (has_digit && (has_upper || has_lower))
+        || (has_upper && has_lower && has_dash_or_underscore)
+}
+
+/// Strips a trailing 11-character YouTube video ID (`-<id>` or ` [<id>]`).
+pub fn strip_youtube_id(raw: &str) -> &str {
+    let trimmed = raw.trim_end();
+    if trimmed.len() >= 13 {
+        let id_start = trimmed.len() - 11;
+        let sep_idx = id_start - 1;
+        if trimmed.is_char_boundary(sep_idx)
+            && trimmed.as_bytes()[sep_idx] == b'-'
+            && looks_like_youtube_id(&trimmed[id_start..])
+        {
+            let before = &trimmed[..sep_idx];
+            if before
+                .chars()
+                .last()
+                .map(|c| !c.is_whitespace())
+                .unwrap_or(false)
+            {
+                return before.trim_end();
+            }
+        }
+    }
+    if trimmed.len() >= 14 && trimmed.ends_with(']') {
+        let id_end = trimmed.len() - 1;
+        let id_start = id_end - 11;
+        let open_idx = id_start - 1;
+        if trimmed.is_char_boundary(open_idx)
+            && trimmed.as_bytes()[open_idx] == b'['
+            && looks_like_youtube_id(&trimmed[id_start..id_end])
+        {
+            return trimmed[..open_idx].trim_end();
+        }
+    }
+    trimmed
+}
+
+fn is_version_modifier(rhs: &str) -> bool {
+    let lower = rhs
+        .trim()
+        .trim_start_matches(['(', '[', '{'])
+        .trim_start()
+        .to_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    const MODIFIERS: &[&str] = &[
+        "slowed",
+        "sped up",
+        "speed up",
+        "super slowed",
+        "ultra slowed",
+        "reverb",
+        "nightcore",
+        "remix",
+        "instrumental",
+        "lyrics",
+        "lyric video",
+        "audio",
+        "official",
+        "live",
+        "acoustic",
+        "demo",
+        "edit",
+        "version",
+        "extended",
+        "clean",
+        "explicit",
+        "full",
+    ];
+    MODIFIERS.iter().any(|m| {
+        lower == *m
+            || lower
+                .strip_prefix(m)
+                .and_then(|rest| rest.chars().next())
+                .map(|c| !c.is_alphanumeric())
+                .unwrap_or(false)
+    })
+}
+
+/// Cleans YouTube IDs and splits `"Artist - Title"` patterns into `(title, artist)`.
+pub fn normalize_title_and_artist(
+    raw_title: &str,
+    raw_artist: Option<String>,
+) -> (String, Option<String>) {
+    let cleaned = strip_youtube_id(raw_title).trim();
+    let mut earliest: Option<(usize, &str)> = None;
+    for sep in [" - ", " – ", " — "] {
+        if let Some(pos) = cleaned.find(sep) {
+            if earliest.map(|(best, _)| pos < best).unwrap_or(true) {
+                earliest = Some((pos, sep));
+            }
+        }
+    }
+
+    if let Some((pos, sep)) = earliest {
+        let lhs = cleaned[..pos].trim();
+        let rhs = cleaned[pos + sep.len()..].trim();
+        if !lhs.is_empty() && !rhs.is_empty() && !is_version_modifier(rhs) {
+            return (rhs.to_string(), Some(lhs.to_string()));
+        }
+    }
+
+    let artist = raw_artist
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty());
+    (cleaned.to_string(), artist)
+}
+
 /// Extracts metadata and optional embedded cover art from `path`.
 ///
 /// Never fails on missing or unsupported tags; falls back to the filename stem.
@@ -178,30 +302,29 @@ pub fn extract_metadata(path: &Path, cover_dir: &Path) -> Track {
         cover_art_path: None,
     };
 
-    let Ok(tagged_file) = lofty::read_from_path(path) else {
-        return track;
-    };
+    if let Ok(tagged_file) = lofty::read_from_path(path) {
+        track.duration_ms = tagged_file.properties().duration().as_millis() as u64;
 
-    track.duration_ms = tagged_file.properties().duration().as_millis() as u64;
-
-    let Some(tag) = tagged_file.primary_tag().or_else(|| tagged_file.first_tag()) else {
-        return track;
-    };
-
-    if let Some(title) = non_empty(tag.title()) {
-        track.title = title;
+        if let Some(tag) = tagged_file.primary_tag().or_else(|| tagged_file.first_tag()) {
+            if let Some(title) = non_empty(tag.title()) {
+                track.title = title;
+            }
+            track.artist = non_empty(tag.artist());
+            track.album = non_empty(tag.album());
+            track.album_artist = tag
+                .get_string(&ItemKey::AlbumArtist)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            track.genre = non_empty(tag.genre());
+            track.track_number = tag.track();
+            track.cover_art_path = cache_cover_art(tag.pictures(), cover_dir);
+        }
     }
-    track.artist = non_empty(tag.artist());
-    track.album = non_empty(tag.album());
-    track.album_artist = tag
-        .get_string(&ItemKey::AlbumArtist)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    track.genre = non_empty(tag.genre());
-    track.track_number = tag.track();
-    track.cover_art_path = cache_cover_art(tag.pictures(), cover_dir);
 
+    let (title, artist) = normalize_title_and_artist(&track.title, track.artist.take());
+    track.title = title;
+    track.artist = artist;
     track
 }
 
@@ -256,5 +379,61 @@ mod tests {
         assert_eq!(track.cover_art_path, None);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_youtube_id_removes_trailing_ids_only() {
+        assert_eq!(
+            strip_youtube_id("highest in the room-8wsgLaGUW7s"),
+            "highest in the room"
+        );
+        assert_eq!(
+            strip_youtube_id("Give Me Hope (Official Demo)-mEk9lQeTNA8"),
+            "Give Me Hope (Official Demo)"
+        );
+        assert_eq!(
+            strip_youtube_id("Lost Sky - Fearless pt.II-S19UcWdOA-I"),
+            "Lost Sky - Fearless pt.II"
+        );
+        assert_eq!(
+            strip_youtube_id("Cartoon - On & On (slowed-reverb)"),
+            "Cartoon - On & On (slowed-reverb)"
+        );
+    }
+
+    #[test]
+    fn normalize_title_and_artist_splits_and_guards_modifiers() {
+        assert_eq!(
+            normalize_title_and_artist(
+                "Capital Cities - Safe and Sound (slowed + reverb)",
+                Some("ashk".to_string())
+            ),
+            (
+                "Safe and Sound (slowed + reverb)".to_string(),
+                Some("Capital Cities".to_string())
+            )
+        );
+        assert_eq!(
+            normalize_title_and_artist(
+                "Kaleo – Way Down We Go [Slowed + Reverb]",
+                Some("Delva".to_string())
+            ),
+            (
+                "Way Down We Go [Slowed + Reverb]".to_string(),
+                Some("Kaleo".to_string())
+            )
+        );
+        assert_eq!(
+            normalize_title_and_artist("EsDeeKid - Century", Some("EsDeeKid".to_string())),
+            ("Century".to_string(), Some("EsDeeKid".to_string()))
+        );
+        assert_eq!(
+            normalize_title_and_artist("lilacs - slowed", Some("azrxel, abxddon".to_string())),
+            ("lilacs - slowed".to_string(), Some("azrxel, abxddon".to_string()))
+        );
+        assert_eq!(
+            normalize_title_and_artist("Pani Da Rang", Some("Ayushmann Khurrana".to_string())),
+            ("Pani Da Rang".to_string(), Some("Ayushmann Khurrana".to_string()))
+        );
     }
 }
