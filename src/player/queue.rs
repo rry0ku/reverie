@@ -119,6 +119,7 @@ impl Queue {
         self.repeat
     }
 
+    #[allow(dead_code)]
     pub fn set_repeat(&mut self, mode: RepeatMode) {
         self.repeat = mode;
     }

@@ -164,6 +164,7 @@ impl Library {
         self.tracks.iter().map(|t| t.path.clone()).collect()
     }
 
+    #[allow(dead_code)]
     pub fn add_track(&mut self, track: Track) {
         if let Some(&idx) = self.by_path.get(&track.path) {
             if let Some(slot) = self.tracks.get_mut(idx) {

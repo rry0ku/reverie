@@ -293,6 +293,7 @@ impl Player {
         Ok(mode)
     }
 
+    #[allow(dead_code)]
     pub fn set_repeat(&mut self, mode: RepeatMode) -> Result<()> {
         self.queue.set_repeat(mode);
         if self.status != PlaybackStatus::Stopped {

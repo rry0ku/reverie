@@ -39,10 +39,12 @@ impl Track {
         self.duration_ms as f64 / 1000.0
     }
 
+    #[allow(dead_code)]
     pub fn file_url(&self) -> String {
         path_to_file_url(&self.path)
     }
 
+    #[allow(dead_code)]
     pub fn cover_art_url(&self) -> Option<String> {
         self.cover_art_path.as_deref().map(path_to_file_url)
     }
@@ -56,6 +58,7 @@ impl Track {
 }
 
 /// Converts a local filesystem path into a percent-encoded `file://` URL.
+#[allow(dead_code)]
 pub fn path_to_file_url(path: &Path) -> String {
     let raw = path.to_string_lossy();
     let mut url = String::with_capacity("file://".len() + raw.len());
