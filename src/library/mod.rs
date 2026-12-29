@@ -1,6 +1,7 @@
 //! Recursive library scanning, metadata extraction, and JSON index caching.
 
 pub mod metadata;
+pub mod search;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -11,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 pub use metadata::{Track, extract_metadata, file_stat, path_to_file_url};
+pub use search::fuzzy_search_tracks;
 
 const CACHE_VERSION: u32 = 1;
 

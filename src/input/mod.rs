@@ -13,6 +13,8 @@ pub enum InputMode {
     Normal,
     Search,
     Help,
+    Playlists,
+    PlaylistCreate,
 }
 
 /// High-level user actions produced by keyboard input.
@@ -48,6 +50,14 @@ pub enum Action {
     SearchChar(char),
     SearchBackspace,
     SearchConfirm,
+    OpenPlaylists,
+    PlaylistLoad,
+    PlaylistNew,
+    PlaylistOverwrite,
+    PlaylistDelete,
+    PlaylistNameChar(char),
+    PlaylistNameBackspace,
+    PlaylistNameConfirm,
     ToggleHelp,
     None,
 }
@@ -83,6 +93,28 @@ pub fn map_key_event(key: KeyEvent, mode: InputMode) -> Action {
             }
             _ => Action::None,
         },
+        InputMode::Playlists => match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('P') => Action::CloseOverlay,
+            KeyCode::Char('j') | KeyCode::Down => Action::MoveDown,
+            KeyCode::Char('k') | KeyCode::Up => Action::MoveUp,
+            KeyCode::Enter => Action::PlaylistLoad,
+            KeyCode::Char('c') | KeyCode::Char('n') => Action::PlaylistNew,
+            KeyCode::Char('w') | KeyCode::Char('s') => Action::PlaylistOverwrite,
+            KeyCode::Char('d') | KeyCode::Delete => Action::PlaylistDelete,
+            _ => Action::None,
+        },
+        InputMode::PlaylistCreate => match key.code {
+            KeyCode::Esc => Action::CloseOverlay,
+            KeyCode::Enter => Action::PlaylistNameConfirm,
+            KeyCode::Backspace => Action::PlaylistNameBackspace,
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                Action::PlaylistNameChar(c)
+            }
+            _ => Action::None,
+        },
         InputMode::Normal => match key.code {
             KeyCode::Char('q') => Action::Quit,
             KeyCode::Char('j') | KeyCode::Down => Action::MoveDown,
@@ -110,6 +142,7 @@ pub fn map_key_event(key: KeyEvent, mode: InputMode) -> Action {
             KeyCode::Char('K') => Action::MoveQueueUp,
             KeyCode::Char('J') => Action::MoveQueueDown,
             KeyCode::Char('/') => Action::OpenSearch,
+            KeyCode::Char('P') => Action::OpenPlaylists,
             KeyCode::Esc => Action::CloseOverlay,
             KeyCode::Char('?') => Action::ToggleHelp,
             _ => Action::None,
@@ -182,5 +215,25 @@ mod tests {
     fn help_mode_closes_on_esc_and_question_mark() {
         assert_eq!(map_key_event(key(KeyCode::Esc), InputMode::Help), Action::CloseOverlay);
         assert_eq!(map_key_event(key(KeyCode::Char('?')), InputMode::Help), Action::CloseOverlay);
+    }
+
+    #[test]
+    fn playlist_modes_map_keys_correctly() {
+        assert_eq!(
+            map_key_event(key(KeyCode::Char('P')), InputMode::Normal),
+            Action::OpenPlaylists
+        );
+        assert_eq!(
+            map_key_event(key(KeyCode::Char('c')), InputMode::Playlists),
+            Action::PlaylistNew
+        );
+        assert_eq!(
+            map_key_event(key(KeyCode::Char('q')), InputMode::PlaylistCreate),
+            Action::PlaylistNameChar('q')
+        );
+        assert_eq!(
+            map_key_event(key(KeyCode::Enter), InputMode::PlaylistCreate),
+            Action::PlaylistNameConfirm
+        );
     }
 }

@@ -1,4 +1,7 @@
-//! Configuration and XDG directory helpers.
+//! Configuration, playlists, session persistence, and XDG directory helpers.
+
+pub mod playlists;
+pub mod session;
 
 use std::env;
 use std::path::PathBuf;
@@ -22,7 +25,6 @@ pub fn config_dir() -> PathBuf {
     xdg_dir("XDG_CONFIG_HOME", ".config", "/tmp/reverie-config")
 }
 
-#[allow(dead_code)]
 pub fn data_dir() -> PathBuf {
     xdg_dir("XDG_DATA_HOME", ".local/share", "/tmp/reverie-data")
 }
@@ -33,4 +35,12 @@ pub fn library_cache_path() -> PathBuf {
 
 pub fn cover_cache_dir() -> PathBuf {
     cache_dir().join("covers")
+}
+
+pub fn playlists_dir() -> PathBuf {
+    data_dir().join("playlists")
+}
+
+pub fn session_path() -> PathBuf {
+    data_dir().join("session.json")
 }

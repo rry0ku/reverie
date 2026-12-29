@@ -12,8 +12,9 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Clear, LineGauge, List, ListItem, ListState, Paragraph,
 };
 
+use crate::config::playlists::PlaylistFile;
 use crate::input::InputMode;
-use crate::library::Library;
+use crate::library::{Library, fuzzy_search_tracks};
 use crate::player::{PlaybackStatus, Player, RepeatMode};
 
 pub use terminal::TerminalGuard;
@@ -77,6 +78,10 @@ pub struct UiState {
     pub queue_state: ListState,
     pub search_query: String,
     pub filtered_library: Vec<usize>,
+    pub playlists: Vec<PlaylistFile>,
+    pub playlist_state: ListState,
+    pub playlist_name_input: String,
+    pub active_playlist: Option<String>,
     pub status_message: Option<String>,
     pub layout: LayoutRects,
     pub hovered: Option<HoverTarget>,
@@ -101,6 +106,10 @@ impl UiState {
             queue_state,
             search_query: String::new(),
             filtered_library: (0..library_len).collect(),
+            playlists: Vec::new(),
+            playlist_state: ListState::default(),
+            playlist_name_input: String::new(),
+            active_playlist: None,
             status_message: None,
             layout: LayoutRects::default(),
             hovered: None,
@@ -110,33 +119,16 @@ impl UiState {
     }
 
     pub fn update_filter(&mut self, library: &Library) {
-        let query = self.search_query.trim().to_lowercase();
-        if query.is_empty() {
-            self.filtered_library = (0..library.len()).collect();
-        } else {
-            self.filtered_library = library
-                .tracks()
-                .iter()
-                .enumerate()
-                .filter(|(_, track)| {
-                    let title = track.title.to_lowercase();
-                    let artist = track.artist.as_deref().unwrap_or("").to_lowercase();
-                    let album = track.album.as_deref().unwrap_or("").to_lowercase();
-                    let filename = track
-                        .path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("")
-                        .to_lowercase();
-                    title.contains(&query)
-                        || artist.contains(&query)
-                        || album.contains(&query)
-                        || filename.contains(&query)
-                })
-                .map(|(idx, _)| idx)
-                .collect();
-        }
+        self.filtered_library = fuzzy_search_tracks(&self.search_query, library.tracks());
         clamp_list_state(&mut self.library_state, self.filtered_library.len());
+    }
+
+    pub fn move_playlist_selection(&mut self, delta: isize) {
+        move_list_state(&mut self.playlist_state, self.playlists.len(), delta);
+    }
+
+    pub fn clamp_playlist_selection(&mut self) {
+        clamp_list_state(&mut self.playlist_state, self.playlists.len());
     }
 
     pub fn selected_library_track_index(&self) -> Option<usize> {
@@ -307,6 +299,8 @@ pub fn render(frame: &mut Frame, state: &mut UiState, player: &Player, library: 
 
     if state.mode == InputMode::Help {
         render_help_overlay(frame, area);
+    } else if matches!(state.mode, InputMode::Playlists | InputMode::PlaylistCreate) {
+        render_playlists_overlay(frame, area, state);
     }
 }
 
@@ -797,8 +791,9 @@ fn render_help_overlay(frame: &mut Frame, area: Rect) {
         ("s / r", "Toggle shuffle / cycle repeat"),
         ("a / d", "Add to queue / remove from queue"),
         ("J / K, Drag", "Reorder queue items"),
-        ("/", "Search library"),
-        ("Esc", "Close search / help"),
+        ("/", "Fuzzy search library"),
+        ("P", "Playlists (save/load/del)"),
+        ("Esc", "Close search / overlay"),
         ("? / q", "Toggle help / quit"),
     ];
 
@@ -820,6 +815,87 @@ fn render_help_overlay(frame: &mut Frame, area: Rect) {
             .border_style(Style::default().fg(ACCENT)),
     );
     frame.render_widget(popup, rect);
+}
+
+fn render_playlists_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) {
+    let popup_w = 54u16.min(area.width.saturating_sub(4));
+    let popup_h = 16u16.min(area.height.saturating_sub(4));
+    let x = area.x + (area.width.saturating_sub(popup_w)) / 2;
+    let y = area.y + (area.height.saturating_sub(popup_h)) / 2;
+    let rect = Rect::new(x, y, popup_w, popup_h);
+
+    frame.render_widget(Clear, rect);
+
+    let outer = Block::default()
+        .title(Span::styled(" Playlists ", Style::default().fg(ACCENT)))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Plain)
+        .border_style(Style::default().fg(ACCENT));
+    let inner = outer.inner(rect);
+    frame.render_widget(outer, rect);
+
+    if inner.height < 3 {
+        return;
+    }
+
+    let creating = state.mode == InputMode::PlaylistCreate;
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(if creating {
+            vec![Constraint::Min(1), Constraint::Length(1), Constraint::Length(1)]
+        } else {
+            vec![Constraint::Min(1), Constraint::Length(1)]
+        })
+        .split(inner);
+
+    let items: Vec<ListItem> = if state.playlists.is_empty() {
+        vec![ListItem::new(Line::from(Span::styled(
+            "  (no saved playlists)",
+            Style::default().fg(FG_MUTED),
+        )))]
+    } else {
+        state
+            .playlists
+            .iter()
+            .map(|pl| {
+                let is_active = state.active_playlist.as_deref() == Some(pl.name.as_str());
+                let marker = if is_active { "▸ " } else { "  " };
+                let count = format!("{} track{}", pl.tracks.len(), if pl.tracks.len() == 1 { "" } else { "s" });
+                let fg = if is_active { ACCENT } else { FG_PRIMARY };
+                ListItem::new(Line::from(vec![
+                    Span::styled(marker, Style::default().fg(ACCENT)),
+                    Span::styled(&pl.name, Style::default().fg(fg)),
+                    Span::styled(format!("  ({count})"), Style::default().fg(FG_MUTED)),
+                ]))
+            })
+            .collect()
+    };
+
+    let list = List::new(items).highlight_style(
+        Style::default()
+            .bg(ROW_SELECTED_BG)
+            .add_modifier(Modifier::BOLD),
+    );
+    frame.render_stateful_widget(list, chunks[0], &mut state.playlist_state);
+
+    if creating {
+        let prompt = Paragraph::new(Line::from(vec![
+            Span::styled(" New: ", Style::default().fg(ACCENT)),
+            Span::styled(format!("{}_", state.playlist_name_input), Style::default().fg(FG_PRIMARY)),
+        ]));
+        frame.render_widget(prompt, chunks[1]);
+        let hint = Paragraph::new(Line::from(Span::styled(
+            " Enter:save  Esc:cancel",
+            Style::default().fg(FG_MUTED),
+        )));
+        frame.render_widget(hint, chunks[2]);
+    } else {
+        let hint = Paragraph::new(Line::from(Span::styled(
+            " Enter:load  c:new  w:save  d:del  Esc:close",
+            Style::default().fg(FG_MUTED),
+        )));
+        frame.render_widget(hint, chunks[1]);
+    }
 }
 
 #[cfg(test)]

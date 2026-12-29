@@ -79,7 +79,10 @@ impl MouseState {
 
         match event.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                if mode == InputMode::Help {
+                if matches!(
+                    mode,
+                    InputMode::Help | InputMode::Playlists | InputMode::PlaylistCreate
+                ) {
                     self.drag = DragState::None;
                     return MouseAction::DismissOverlay;
                 }
@@ -184,7 +187,10 @@ impl MouseState {
                 }
             }
             MouseEventKind::Moved => {
-                let next_hover = if mode == InputMode::Help {
+                let next_hover = if matches!(
+                    mode,
+                    InputMode::Help | InputMode::Playlists | InputMode::PlaylistCreate
+                ) {
                     None
                 } else {
                     compute_hover(col, row, layout, library_offset, library_len, queue_offset, queue_len)

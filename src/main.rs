@@ -12,11 +12,13 @@ use anyhow::{Result, bail};
 use clap::Parser;
 use crossterm::event::{self, Event};
 
+use crate::config::playlists as pl_store;
+use crate::config::session::SessionState;
 use crate::input::{Action, InputMode, MouseAction, MouseState, map_key_event};
 use crate::library::{Library, extract_metadata, path_to_file_url};
 use crate::mpris::{
-    MprisCommand, MprisHandle, MprisSnapshot, MprisTrackInfo, fallback_title, index_from_track_id,
-    track_id_for_index,
+    MprisCommand, MprisHandle, MprisPlaylistInfo, MprisSnapshot, MprisTrackInfo, fallback_title,
+    index_from_track_id, track_id_for_index,
 };
 use crate::player::{PlaybackStatus, Player, PlayerEvent};
 use crate::ui::{ControlId, FocusPane, TerminalGuard, UiState};
@@ -43,7 +45,27 @@ fn effective_duration(player: &Player, library: &Library) -> f64 {
     }
 }
 
-fn build_mpris_snapshot(player: &Player, library: &Library) -> MprisSnapshot {
+fn save_session(player: &Player) {
+    let state = SessionState {
+        last_track: player.queue().current_path().map(PathBuf::from),
+        position_secs: player.position(),
+        volume: player.volume(),
+        rate: player.rate(),
+        shuffle: player.queue().shuffle(),
+        repeat: player.queue().repeat(),
+    };
+    let _ = state.save(&config::session_path());
+}
+
+fn playlist_id_for_index(index: usize) -> String {
+    format!("/org/reverie/playlist/{index}")
+}
+
+fn index_from_playlist_id(id: &str) -> Option<usize> {
+    id.strip_prefix("/org/reverie/playlist/")?.parse().ok()
+}
+
+fn build_mpris_snapshot(player: &Player, library: &Library, ui: &UiState) -> MprisSnapshot {
     let tracks = player
         .queue()
         .items()
@@ -82,6 +104,17 @@ fn build_mpris_snapshot(player: &Player, library: &Library) -> MprisSnapshot {
         })
         .collect();
 
+    let playlists = ui
+        .playlists
+        .iter()
+        .enumerate()
+        .map(|(idx, pl)| MprisPlaylistInfo {
+            id: playlist_id_for_index(idx),
+            name: pl.name.clone(),
+            active: ui.active_playlist.as_deref() == Some(pl.name.as_str()),
+        })
+        .collect();
+
     MprisSnapshot {
         status: player.status(),
         position_us: (player.position().max(0.0) * 1_000_000.0) as i64,
@@ -92,8 +125,39 @@ fn build_mpris_snapshot(player: &Player, library: &Library) -> MprisSnapshot {
         shuffle: player.queue().shuffle(),
         current_index: player.queue().current_index(),
         tracks,
-        playlists: Vec::new(),
+        playlists,
     }
+}
+
+fn load_playlist_into_player(
+    index: usize,
+    player: &mut Player,
+    library: &mut Library,
+    ui: &mut UiState,
+) {
+    let Some(pl) = ui.playlists.get(index).cloned() else {
+        return;
+    };
+    let valid_paths: Vec<PathBuf> = pl.tracks.into_iter().filter(|p| p.is_file()).collect();
+    if valid_paths.is_empty() {
+        ui.status_message = Some(format!("Playlist '{}' has no valid files", pl.name));
+        return;
+    }
+
+    player.queue_mut().clear();
+    for path in valid_paths {
+        if library.get_by_path(&path).is_none() {
+            let track = extract_metadata(&path, &config::cover_cache_dir());
+            library.add_track(track);
+        }
+        player.queue_mut().add(path);
+    }
+    player.queue_mut().select(0);
+    let _ = player.load_and_play_current();
+    ui.update_filter(library);
+    ui.queue_state.select(Some(0));
+    ui.active_playlist = Some(pl.name.clone());
+    ui.status_message = Some(format!("Loaded playlist: {}", pl.name));
 }
 
 fn play_library_row(player: &mut Player, library: &Library, ui: &mut UiState, row_idx: usize) {
@@ -118,7 +182,7 @@ fn play_library_row(player: &mut Player, library: &Library, ui: &mut UiState, ro
 fn handle_action(
     action: Action,
     player: &mut Player,
-    library: &Library,
+    library: &mut Library,
     ui: &mut UiState,
     mpris: &mut MprisHandle,
 ) -> Result<bool> {
@@ -126,11 +190,19 @@ fn handle_action(
         Action::Quit => return Ok(true),
         Action::None => {}
         Action::MoveUp => {
-            ui.move_selection(-1, player.queue().len());
+            if ui.mode == InputMode::Playlists {
+                ui.move_playlist_selection(-1);
+            } else {
+                ui.move_selection(-1, player.queue().len());
+            }
             ui.dirty = true;
         }
         Action::MoveDown => {
-            ui.move_selection(1, player.queue().len());
+            if ui.mode == InputMode::Playlists {
+                ui.move_playlist_selection(1);
+            } else {
+                ui.move_selection(1, player.queue().len());
+            }
             ui.dirty = true;
         }
         Action::PageUp => {
@@ -286,16 +358,114 @@ fn handle_action(
             ui.status_message = None;
             ui.dirty = true;
         }
+        Action::OpenPlaylists => {
+            ui.playlists = pl_store::list_playlists(&config::playlists_dir());
+            ui.clamp_playlist_selection();
+            ui.mode = InputMode::Playlists;
+            ui.dirty = true;
+        }
+        Action::PlaylistLoad => {
+            if let Some(idx) = ui.playlist_state.selected() {
+                load_playlist_into_player(idx, player, library, ui);
+                ui.mode = InputMode::Normal;
+            }
+            ui.dirty = true;
+        }
+        Action::PlaylistNew => {
+            ui.playlist_name_input.clear();
+            ui.mode = InputMode::PlaylistCreate;
+            ui.dirty = true;
+        }
+        Action::PlaylistOverwrite => {
+            if let Some(idx) = ui.playlist_state.selected() {
+                if let Some(name) = ui.playlists.get(idx).map(|p| p.name.clone()) {
+                    match pl_store::save_playlist(
+                        &config::playlists_dir(),
+                        &name,
+                        player.queue().items(),
+                    ) {
+                        Ok(_) => {
+                            ui.playlists = pl_store::list_playlists(&config::playlists_dir());
+                            ui.clamp_playlist_selection();
+                            ui.active_playlist = Some(name.clone());
+                            ui.status_message = Some(format!("Saved playlist: {name}"));
+                        }
+                        Err(err) => ui.status_message = Some(format!("Save error: {err}")),
+                    }
+                }
+            }
+            ui.dirty = true;
+        }
+        Action::PlaylistDelete => {
+            if let Some(idx) = ui.playlist_state.selected() {
+                if let Some(name) = ui.playlists.get(idx).map(|p| p.name.clone()) {
+                    match pl_store::delete_playlist(&config::playlists_dir(), &name) {
+                        Ok(true) => {
+                            if ui.active_playlist.as_deref() == Some(name.as_str()) {
+                                ui.active_playlist = None;
+                            }
+                            ui.playlists = pl_store::list_playlists(&config::playlists_dir());
+                            ui.clamp_playlist_selection();
+                            ui.status_message = Some(format!("Deleted playlist: {name}"));
+                        }
+                        Ok(false) => {}
+                        Err(err) => ui.status_message = Some(format!("Delete error: {err}")),
+                    }
+                }
+            }
+            ui.dirty = true;
+        }
+        Action::PlaylistNameChar(c) => {
+            ui.playlist_name_input.push(c);
+            ui.dirty = true;
+        }
+        Action::PlaylistNameBackspace => {
+            ui.playlist_name_input.pop();
+            ui.dirty = true;
+        }
+        Action::PlaylistNameConfirm => {
+            let name = ui.playlist_name_input.trim().to_string();
+            if !name.is_empty() {
+                match pl_store::save_playlist(
+                    &config::playlists_dir(),
+                    &name,
+                    player.queue().items(),
+                ) {
+                    Ok(_) => {
+                        ui.playlists = pl_store::list_playlists(&config::playlists_dir());
+                        if let Some(pos) = ui.playlists.iter().position(|p| p.name == name) {
+                            ui.playlist_state.select(Some(pos));
+                        }
+                        ui.active_playlist = Some(name.clone());
+                        ui.status_message = Some(format!("Created playlist: {name}"));
+                    }
+                    Err(err) => ui.status_message = Some(format!("Save error: {err}")),
+                }
+            }
+            ui.playlist_name_input.clear();
+            ui.mode = InputMode::Playlists;
+            ui.dirty = true;
+        }
         Action::CloseOverlay => {
-            if ui.mode == InputMode::Search {
-                ui.search_query.clear();
-                ui.update_filter(library);
-                ui.mode = InputMode::Normal;
-            } else if ui.mode == InputMode::Help {
-                ui.mode = InputMode::Normal;
-            } else if !ui.search_query.is_empty() {
-                ui.search_query.clear();
-                ui.update_filter(library);
+            match ui.mode {
+                InputMode::Search => {
+                    ui.search_query.clear();
+                    ui.update_filter(library);
+                    ui.mode = InputMode::Normal;
+                }
+                InputMode::Help | InputMode::Playlists => {
+                    ui.mode = InputMode::Normal;
+                }
+                InputMode::PlaylistCreate => {
+                    ui.playlist_name_input.clear();
+                    ui.mode = InputMode::Playlists;
+                }
+                InputMode::Normal => {
+                    if !ui.search_query.is_empty() {
+                        ui.search_query.clear();
+                        ui.update_filter(library);
+                    }
+                }
             }
             ui.dirty = true;
         }
@@ -480,11 +650,7 @@ fn handle_mpris_command(
                 let track = extract_metadata(&path, &config::cover_cache_dir());
                 library.add_track(track);
                 ui.update_filter(library);
-                let qpos = player
-                    .queue()
-                    .items()
-                    .iter()
-                    .position(|p| p == &path);
+                let qpos = player.queue().items().iter().position(|p| p == &path);
                 if let Some(idx) = qpos {
                     let _ = player.play_index(idx);
                     ui.queue_state.select(Some(idx));
@@ -541,8 +707,10 @@ fn handle_mpris_command(
                 ui.queue_state.select(Some(idx));
             }
         }
-        MprisCommand::ActivatePlaylist(_) => {
-            // Playlist loading is added in Stage 7.
+        MprisCommand::ActivatePlaylist(id) => {
+            if let Some(idx) = index_from_playlist_id(&id) {
+                load_playlist_into_player(idx, player, library, ui);
+            }
         }
     }
     ui.dirty = true;
@@ -568,13 +736,33 @@ fn main() -> Result<()> {
 
     let mut guard = TerminalGuard::enter()?;
     let mut ui = UiState::new(library.len(), player.queue().len());
+    ui.playlists = pl_store::list_playlists(&config::playlists_dir());
+    ui.clamp_playlist_selection();
     let mut mouse = MouseState::default();
+
+    // Restore last session settings and resume position if the track is in the queue.
+    let mut pending_resume_seek: Option<f64> = None;
+    if let Some(session) = SessionState::load(&config::session_path()) {
+        let _ = player.set_volume(session.volume);
+        let _ = player.set_rate(session.rate);
+        player.queue_mut().set_shuffle(session.shuffle);
+        player.queue_mut().set_repeat(session.repeat);
+        if let Some(last_path) = session.last_track {
+            if let Some(pos) = player.queue().items().iter().position(|p| p == &last_path) {
+                player.queue_mut().select(pos);
+                ui.queue_state.select(Some(pos));
+                if session.position_secs > 1.0 {
+                    pending_resume_seek = Some(session.position_secs);
+                }
+            }
+        }
+    }
 
     if let Err(err) = player.load_and_play_current() {
         ui.status_message = Some(format!("Playback error: {err}"));
     }
 
-    let mut mpris = MprisHandle::start(build_mpris_snapshot(&player, &library));
+    let mut mpris = MprisHandle::start(build_mpris_snapshot(&player, &library, &ui));
 
     let tick_rate = Duration::from_millis(250);
     let mut last_tick = Instant::now();
@@ -591,6 +779,7 @@ fn main() -> Result<()> {
 
         while let Some(cmd) = mpris.try_recv_command() {
             if handle_mpris_command(cmd, &mut player, &mut library, &mut ui, &mut mpris) {
+                save_session(&player);
                 return Ok(());
             }
             state_changed = true;
@@ -600,7 +789,7 @@ fn main() -> Result<()> {
             match event::read()? {
                 Event::Key(key) => {
                     let action = map_key_event(key, ui.mode);
-                    if handle_action(action, &mut player, &library, &mut ui, &mut mpris)? {
+                    if handle_action(action, &mut player, &mut library, &mut ui, &mut mpris)? {
                         break;
                     }
                     state_changed = true;
@@ -634,7 +823,18 @@ fn main() -> Result<()> {
 
         while let Ok(Some(ev)) = player.poll_event(0.0) {
             match ev {
-                PlayerEvent::TrackAdvanced(_) | PlayerEvent::FileLoaded => {
+                PlayerEvent::FileLoaded => {
+                    if let Some(seek_to) = pending_resume_seek.take() {
+                        if player.seek_absolute(seek_to).is_ok() {
+                            mpris.emit_seeked(seek_to);
+                        }
+                    }
+                    ui.status_message = None;
+                    ui.dirty = true;
+                    state_changed = true;
+                }
+                PlayerEvent::TrackAdvanced(_) => {
+                    save_session(&player);
                     ui.status_message = None;
                     ui.dirty = true;
                     state_changed = true;
@@ -649,7 +849,10 @@ fn main() -> Result<()> {
                     ui.dirty = true;
                     state_changed = true;
                 }
-                PlayerEvent::Shutdown => return Ok(()),
+                PlayerEvent::Shutdown => {
+                    save_session(&player);
+                    return Ok(());
+                }
             }
         }
 
@@ -662,9 +865,10 @@ fn main() -> Result<()> {
         }
 
         if state_changed {
-            mpris.sync_state(build_mpris_snapshot(&player, &library));
+            mpris.sync_state(build_mpris_snapshot(&player, &library, &ui));
         }
     }
 
+    save_session(&player);
     Ok(())
 }
