@@ -46,7 +46,7 @@ Music for the terminal. Fast, local, Linux-only.
 ### 2. Build and install
 
 ```bash
-git clone <repo-url> reverie
+git clone https://github.com/rry0ku/reverie.git
 cd reverie
 cargo install --path .
 ```

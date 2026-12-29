@@ -3,6 +3,7 @@ name = "reverie"
 version = "0.1.0"
 edition = "2024"
 description = "A minimal, nostalgic pure TUI music player for local audio files on Linux"
+repository = "https://github.com/rry0ku/reverie"
 
 [dependencies]
 libmpv2 = "7"
