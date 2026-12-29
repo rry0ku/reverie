@@ -1,6 +1,6 @@
 # reverie
 
-A minimal, nostalgic, pure-TUI music player for local audio files on Linux. No CLI flags, no clutter, no network.
+Music for the terminal. Fast, local, Linux-only.
 
 ![Home Screen](screenshots/home.png)
 
