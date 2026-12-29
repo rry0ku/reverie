@@ -13,7 +13,11 @@ use clap::Parser;
 use crossterm::event::{self, Event};
 
 use crate::input::{Action, InputMode, MouseAction, MouseState, map_key_event};
-use crate::library::Library;
+use crate::library::{Library, extract_metadata, path_to_file_url};
+use crate::mpris::{
+    MprisCommand, MprisHandle, MprisSnapshot, MprisTrackInfo, fallback_title, index_from_track_id,
+    track_id_for_index,
+};
 use crate::player::{PlaybackStatus, Player, PlayerEvent};
 use crate::ui::{ControlId, FocusPane, TerminalGuard, UiState};
 
@@ -36,6 +40,59 @@ fn effective_duration(player: &Player, library: &Library) -> f64 {
             .and_then(|p| library.get_by_path(p))
             .map(|t| t.duration_secs())
             .unwrap_or(0.0)
+    }
+}
+
+fn build_mpris_snapshot(player: &Player, library: &Library) -> MprisSnapshot {
+    let tracks = player
+        .queue()
+        .items()
+        .iter()
+        .enumerate()
+        .map(|(idx, path)| {
+            if let Some(track) = library.get_by_path(path) {
+                MprisTrackInfo {
+                    id: track_id_for_index(idx),
+                    path: track.path.clone(),
+                    title: track.title.clone(),
+                    artist: track.artist.clone(),
+                    album: track.album.clone(),
+                    album_artist: track.album_artist.clone(),
+                    genre: track.genre.clone(),
+                    track_number: track.track_number,
+                    duration_us: (track.duration_ms as i64) * 1000,
+                    file_url: track.file_url(),
+                    cover_art_url: track.cover_art_url(),
+                }
+            } else {
+                MprisTrackInfo {
+                    id: track_id_for_index(idx),
+                    path: path.clone(),
+                    title: fallback_title(path),
+                    artist: None,
+                    album: None,
+                    album_artist: None,
+                    genre: None,
+                    track_number: None,
+                    duration_us: 0,
+                    file_url: path_to_file_url(path),
+                    cover_art_url: None,
+                }
+            }
+        })
+        .collect();
+
+    MprisSnapshot {
+        status: player.status(),
+        position_us: (player.position().max(0.0) * 1_000_000.0) as i64,
+        position_updated_at: Instant::now(),
+        volume: (player.volume() / 100.0).clamp(0.0, 1.0),
+        rate: player.rate(),
+        repeat: player.queue().repeat(),
+        shuffle: player.queue().shuffle(),
+        current_index: player.queue().current_index(),
+        tracks,
+        playlists: Vec::new(),
     }
 }
 
@@ -63,6 +120,7 @@ fn handle_action(
     player: &mut Player,
     library: &Library,
     ui: &mut UiState,
+    mpris: &mut MprisHandle,
 ) -> Result<bool> {
     match action {
         Action::Quit => return Ok(true),
@@ -92,11 +150,15 @@ fn handle_action(
             ui.dirty = true;
         }
         Action::SeekBackward(secs) => {
-            let _ = player.seek_relative(-secs);
+            if player.seek_relative(-secs).is_ok() {
+                mpris.emit_seeked(player.position());
+            }
             ui.dirty = true;
         }
         Action::SeekForward(secs) => {
-            let _ = player.seek_relative(secs);
+            if player.seek_relative(secs).is_ok() {
+                mpris.emit_seeked(player.position());
+            }
             ui.dirty = true;
         }
         Action::PlaySelected => {
@@ -268,6 +330,7 @@ fn handle_mouse_action(
     player: &mut Player,
     library: &Library,
     ui: &mut UiState,
+    mpris: &mut MprisHandle,
 ) {
     match action {
         MouseAction::None => {}
@@ -307,7 +370,10 @@ fn handle_mouse_action(
         MouseAction::SeekRatio(ratio) => {
             let dur = effective_duration(player, library);
             if dur > 0.0 {
-                let _ = player.seek_absolute(dur * ratio.clamp(0.0, 1.0));
+                let target = dur * ratio.clamp(0.0, 1.0);
+                if player.seek_absolute(target).is_ok() {
+                    mpris.emit_seeked(target);
+                }
                 ui.dirty = true;
             }
         }
@@ -363,10 +429,130 @@ fn handle_mouse_action(
     }
 }
 
+fn handle_mpris_command(
+    cmd: MprisCommand,
+    player: &mut Player,
+    library: &mut Library,
+    ui: &mut UiState,
+    mpris: &mut MprisHandle,
+) -> bool {
+    match cmd {
+        MprisCommand::Quit => return true,
+        MprisCommand::Play => {
+            let _ = player.play();
+        }
+        MprisCommand::Pause => {
+            let _ = player.pause();
+        }
+        MprisCommand::PlayPause => {
+            let _ = player.toggle_pause();
+        }
+        MprisCommand::Stop => {
+            let _ = player.stop();
+        }
+        MprisCommand::Next => {
+            let _ = player.next_track();
+        }
+        MprisCommand::Previous => {
+            let _ = player.prev_track();
+        }
+        MprisCommand::Seek(offset_us) => {
+            let offset_secs = offset_us as f64 / 1_000_000.0;
+            if player.seek_relative(offset_secs).is_ok() {
+                mpris.emit_seeked(player.position());
+            }
+        }
+        MprisCommand::SetPosition {
+            track_id,
+            position_us,
+        } => {
+            if let Some(target_idx) = index_from_track_id(&track_id) {
+                if player.queue().current_index() == Some(target_idx) {
+                    let target_secs = (position_us as f64 / 1_000_000.0).max(0.0);
+                    if player.seek_absolute(target_secs).is_ok() {
+                        mpris.emit_seeked(target_secs);
+                    }
+                }
+            }
+        }
+        MprisCommand::OpenUri(path) => {
+            if path.is_file() {
+                let track = extract_metadata(&path, &config::cover_cache_dir());
+                library.add_track(track);
+                ui.update_filter(library);
+                let qpos = player
+                    .queue()
+                    .items()
+                    .iter()
+                    .position(|p| p == &path);
+                if let Some(idx) = qpos {
+                    let _ = player.play_index(idx);
+                    ui.queue_state.select(Some(idx));
+                } else {
+                    let _ = player.add_to_queue(path);
+                    let last = player.queue().len().saturating_sub(1);
+                    let _ = player.play_index(last);
+                    ui.queue_state.select(Some(last));
+                }
+            }
+        }
+        MprisCommand::SetVolume(vol) => {
+            let _ = player.set_volume((vol * 100.0).clamp(0.0, 100.0));
+        }
+        MprisCommand::SetRate(rate) => {
+            let _ = player.set_rate(rate);
+        }
+        MprisCommand::SetLoopStatus(mode) => {
+            let _ = player.set_repeat(mode);
+        }
+        MprisCommand::SetShuffle(enabled) => {
+            player.queue_mut().set_shuffle(enabled);
+            if player.status() != PlaybackStatus::Stopped {
+                let _ = player.sync_gapless_next();
+            }
+        }
+        MprisCommand::TrackListAdd {
+            path,
+            after_track: _,
+            set_as_current,
+        } => {
+            if path.is_file() {
+                let track = extract_metadata(&path, &config::cover_cache_dir());
+                library.add_track(track);
+                ui.update_filter(library);
+                let _ = player.add_to_queue(path);
+                ui.clamp_selections(player.queue().len());
+                if set_as_current {
+                    let last = player.queue().len().saturating_sub(1);
+                    let _ = player.play_index(last);
+                    ui.queue_state.select(Some(last));
+                }
+            }
+        }
+        MprisCommand::TrackListRemove(track_id) => {
+            if let Some(idx) = index_from_track_id(&track_id) {
+                let _ = player.remove_from_queue(idx);
+                ui.clamp_selections(player.queue().len());
+            }
+        }
+        MprisCommand::TrackListGoTo(track_id) => {
+            if let Some(idx) = index_from_track_id(&track_id) {
+                let _ = player.play_index(idx);
+                ui.queue_state.select(Some(idx));
+            }
+        }
+        MprisCommand::ActivatePlaylist(_) => {
+            // Playlist loading is added in Stage 7.
+        }
+    }
+    ui.dirty = true;
+    false
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    let library = Library::scan_paths(
+    let mut library = Library::scan_paths(
         &cli.paths,
         &config::library_cache_path(),
         &config::cover_cache_dir(),
@@ -388,6 +574,8 @@ fn main() -> Result<()> {
         ui.status_message = Some(format!("Playback error: {err}"));
     }
 
+    let mut mpris = MprisHandle::start(build_mpris_snapshot(&player, &library));
+
     let tick_rate = Duration::from_millis(250);
     let mut last_tick = Instant::now();
 
@@ -399,13 +587,23 @@ fn main() -> Result<()> {
             ui.dirty = false;
         }
 
+        let mut state_changed = false;
+
+        while let Some(cmd) = mpris.try_recv_command() {
+            if handle_mpris_command(cmd, &mut player, &mut library, &mut ui, &mut mpris) {
+                return Ok(());
+            }
+            state_changed = true;
+        }
+
         if event::poll(Duration::from_millis(50))? {
             match event::read()? {
                 Event::Key(key) => {
                     let action = map_key_event(key, ui.mode);
-                    if handle_action(action, &mut player, &library, &mut ui)? {
+                    if handle_action(action, &mut player, &library, &mut ui, &mut mpris)? {
                         break;
                     }
+                    state_changed = true;
                 }
                 Event::Mouse(mouse_event) => {
                     let action = mouse.handle_mouse_event(
@@ -424,7 +622,8 @@ fn main() -> Result<()> {
                         ui.dragging_queue_index = next_drag;
                         ui.dirty = true;
                     }
-                    handle_mouse_action(action, &mut player, &library, &mut ui);
+                    handle_mouse_action(action, &mut player, &library, &mut ui, &mut mpris);
+                    state_changed = true;
                 }
                 Event::Resize(_, _) => {
                     ui.dirty = true;
@@ -438,14 +637,17 @@ fn main() -> Result<()> {
                 PlayerEvent::TrackAdvanced(_) | PlayerEvent::FileLoaded => {
                     ui.status_message = None;
                     ui.dirty = true;
+                    state_changed = true;
                 }
                 PlayerEvent::QueueEnded => {
                     ui.status_message = Some("Queue ended".to_string());
                     ui.dirty = true;
+                    state_changed = true;
                 }
                 PlayerEvent::PlaybackError(msg) => {
                     ui.status_message = Some(format!("Error: {msg}"));
                     ui.dirty = true;
+                    state_changed = true;
                 }
                 PlayerEvent::Shutdown => return Ok(()),
             }
@@ -455,7 +657,12 @@ fn main() -> Result<()> {
             last_tick = Instant::now();
             if player.status() == PlaybackStatus::Playing {
                 ui.dirty = true;
+                state_changed = true;
             }
+        }
+
+        if state_changed {
+            mpris.sync_state(build_mpris_snapshot(&player, &library));
         }
     }
 

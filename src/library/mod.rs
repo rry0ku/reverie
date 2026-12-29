@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
-pub use metadata::{Track, extract_metadata, file_stat};
+pub use metadata::{Track, extract_metadata, file_stat, path_to_file_url};
 
 const CACHE_VERSION: u32 = 1;
 
