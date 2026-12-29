@@ -1,6 +1,10 @@
-//! Keyboard input mapping for normal, search, and help modes.
+//! Keyboard and mouse input mapping for normal, search, and help modes.
+
+pub mod mouse;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+pub use mouse::{MouseAction, MouseState};
 
 /// Active input mode controlling how keystrokes are interpreted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

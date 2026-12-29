@@ -5,7 +5,7 @@ use std::panic;
 
 use anyhow::{Context, Result};
 use crossterm::cursor::{Hide, Show};
-use crossterm::event::DisableMouseCapture;
+use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -24,7 +24,7 @@ pub fn restore_terminal() {
     );
 }
 
-/// RAII guard that enters raw mode + alternate screen and restores the terminal on drop or panic.
+/// RAII guard that enters raw mode, alternate screen, and mouse capture, restoring on drop/panic.
 pub struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<Stdout>>,
 }
@@ -38,7 +38,12 @@ impl TerminalGuard {
         }));
 
         enable_raw_mode().context("failed to enable raw mode")?;
-        if let Err(err) = execute!(io::stdout(), EnterAlternateScreen, Hide) {
+        if let Err(err) = execute!(
+            io::stdout(),
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            Hide
+        ) {
             restore_terminal();
             return Err(err).context("failed to enter alternate screen");
         }

@@ -25,6 +25,41 @@ const ACCENT: Color = Color::Rgb(198, 159, 108);
 const ACTIVE_BADGE: Color = Color::Rgb(143, 173, 136);
 const BORDER_DIM: Color = Color::Rgb(84, 82, 78);
 const ROW_SELECTED_BG: Color = Color::Rgb(48, 46, 43);
+const ROW_HOVER_BG: Color = Color::Rgb(36, 35, 33);
+
+/// Clickable controls inside the now-playing bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlId {
+    Prev,
+    PlayPause,
+    Next,
+    Shuffle,
+    Repeat,
+}
+
+/// Interactive region currently under the mouse pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoverTarget {
+    LibraryRow(usize),
+    QueueRow(usize),
+    Control(ControlId),
+    ProgressBar,
+    VolumeBar,
+}
+
+/// Terminal rects captured during render for accurate mouse hit-testing.
+#[derive(Debug, Default, Clone)]
+pub struct LayoutRects {
+    pub library_list_inner: Rect,
+    pub queue_list_inner: Rect,
+    pub progress_bar: Rect,
+    pub volume_bar: Rect,
+    pub btn_prev: Rect,
+    pub btn_play_pause: Rect,
+    pub btn_next: Rect,
+    pub btn_shuffle: Rect,
+    pub btn_repeat: Rect,
+}
 
 /// Currently focused list pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -43,6 +78,9 @@ pub struct UiState {
     pub search_query: String,
     pub filtered_library: Vec<usize>,
     pub status_message: Option<String>,
+    pub layout: LayoutRects,
+    pub hovered: Option<HoverTarget>,
+    pub dragging_queue_index: Option<usize>,
     pub dirty: bool,
 }
 
@@ -64,6 +102,9 @@ impl UiState {
             search_query: String::new(),
             filtered_library: (0..library_len).collect(),
             status_message: None,
+            layout: LayoutRects::default(),
+            hovered: None,
+            dragging_queue_index: None,
             dirty: true,
         }
     }
@@ -118,16 +159,37 @@ impl UiState {
         }
     }
 
+    pub fn scroll_library(&mut self, delta: isize) {
+        let len = self.filtered_library.len();
+        let height = self.layout.library_list_inner.height as usize;
+        scroll_list_offset(&mut self.library_state, len, height, delta);
+    }
+
+    pub fn scroll_queue(&mut self, queue_len: usize, delta: isize) {
+        let height = self.layout.queue_list_inner.height as usize;
+        scroll_list_offset(&mut self.queue_state, queue_len, height, delta);
+    }
+
     pub fn jump_selection(&mut self, top: bool, queue_len: usize) {
         match self.focus {
             FocusPane::Library => {
                 let len = self.filtered_library.len();
-                self.library_state
-                    .select(if len == 0 { None } else if top { Some(0) } else { Some(len - 1) });
+                self.library_state.select(if len == 0 {
+                    None
+                } else if top {
+                    Some(0)
+                } else {
+                    Some(len - 1)
+                });
             }
             FocusPane::Queue => {
-                self.queue_state
-                    .select(if queue_len == 0 { None } else if top { Some(0) } else { Some(queue_len - 1) });
+                self.queue_state.select(if queue_len == 0 {
+                    None
+                } else if top {
+                    Some(0)
+                } else {
+                    Some(queue_len - 1)
+                });
             }
         }
     }
@@ -158,6 +220,15 @@ fn move_list_state(state: &mut ListState, len: usize, delta: isize) {
     let current = state.selected().unwrap_or(0) as isize;
     let next = (current + delta).clamp(0, (len - 1) as isize) as usize;
     state.select(Some(next));
+}
+
+fn scroll_list_offset(state: &mut ListState, len: usize, view_height: usize, delta: isize) {
+    if len == 0 || view_height == 0 {
+        return;
+    }
+    let max_offset = len.saturating_sub(view_height);
+    let next = (state.offset() as isize + delta).clamp(0, max_offset as isize) as usize;
+    *state.offset_mut() = next;
 }
 
 pub fn format_time(secs: f64) -> String {
@@ -201,7 +272,16 @@ fn pane_border_style(focused: bool) -> Style {
     }
 }
 
-/// Renders the entire `reverie` TUI frame.
+fn inner_rect(rect: Rect) -> Rect {
+    Rect::new(
+        rect.x.saturating_add(1),
+        rect.y.saturating_add(1),
+        rect.width.saturating_sub(2),
+        rect.height.saturating_sub(2),
+    )
+}
+
+/// Renders the entire `reverie` TUI frame and updates `state.layout`.
 pub fn render(frame: &mut Frame, state: &mut UiState, player: &Player, library: &Library) {
     let area = frame.area();
     let vertical = Layout::default()
@@ -270,15 +350,20 @@ fn render_library_pane(
         area
     };
 
+    state.layout.library_list_inner = inner_rect(list_area);
+
     let current_path = player.queue().current_path();
     let inner_width = list_area.width.saturating_sub(2) as usize;
+    let hovered = state.hovered;
 
     let items: Vec<ListItem> = state
         .filtered_library
         .iter()
-        .filter_map(|&idx| library.tracks().get(idx))
-        .map(|track| {
+        .enumerate()
+        .filter_map(|(row_idx, &lib_idx)| library.tracks().get(lib_idx).map(|t| (row_idx, t)))
+        .map(|(row_idx, track)| {
             let is_playing = current_path == Some(track.path.as_path());
+            let is_hovered = hovered == Some(HoverTarget::LibraryRow(row_idx));
             let marker = if is_playing { "▸ " } else { "  " };
             let dur = if track.duration_ms > 0 {
                 format_time(track.duration_secs())
@@ -287,7 +372,7 @@ fn render_library_pane(
             };
             let dur_len = dur.len();
             let avail_label = inner_width
-                .saturating_sub(2) // marker
+                .saturating_sub(2)
                 .saturating_sub(if dur_len > 0 { dur_len + 1 } else { 0 });
             let label = truncate_to_width(&track.format_label(), avail_label);
             let pad = inner_width
@@ -296,12 +381,16 @@ fn render_library_pane(
                 .saturating_sub(dur_len);
 
             let fg = if is_playing { ACCENT } else { FG_PRIMARY };
-            ListItem::new(Line::from(vec![
+            let mut item = ListItem::new(Line::from(vec![
                 Span::styled(marker, Style::default().fg(ACCENT)),
                 Span::styled(label, Style::default().fg(fg)),
                 Span::raw(" ".repeat(pad)),
                 Span::styled(dur, Style::default().fg(FG_MUTED)),
-            ]))
+            ]));
+            if is_hovered {
+                item = item.style(Style::default().bg(ROW_HOVER_BG));
+            }
+            item
         })
         .collect();
 
@@ -310,7 +399,10 @@ fn render_library_pane(
     let list = List::new(items)
         .block(
             Block::default()
-                .title(Span::styled(title, Style::default().fg(if focused { ACCENT } else { FG_MUTED })))
+                .title(Span::styled(
+                    title,
+                    Style::default().fg(if focused { ACCENT } else { FG_MUTED }),
+                ))
                 .borders(Borders::ALL)
                 .border_type(BorderType::Plain)
                 .border_style(pane_border_style(focused)),
@@ -331,8 +423,12 @@ fn render_queue_pane(
     player: &Player,
     library: &Library,
 ) {
+    state.layout.queue_list_inner = inner_rect(area);
+
     let current_idx = player.queue().current_index();
     let inner_width = area.width.saturating_sub(2) as usize;
+    let hovered = state.hovered;
+    let dragging = state.dragging_queue_index;
 
     let items: Vec<ListItem> = player
         .queue()
@@ -341,16 +437,34 @@ fn render_queue_pane(
         .enumerate()
         .map(|(idx, path)| {
             let is_playing = current_idx == Some(idx);
-            let marker = if is_playing { "▸ " } else { "  " };
+            let is_hovered = hovered == Some(HoverTarget::QueueRow(idx));
+            let is_dragging = dragging == Some(idx);
+            let marker = if is_dragging {
+                "≡ "
+            } else if is_playing {
+                "▸ "
+            } else {
+                "  "
+            };
             let label = truncate_to_width(
                 &track_label_for_path(library, path),
                 inner_width.saturating_sub(2),
             );
-            let fg = if is_playing { ACCENT } else { FG_PRIMARY };
-            ListItem::new(Line::from(vec![
+            let fg = if is_playing || is_dragging {
+                ACCENT
+            } else {
+                FG_PRIMARY
+            };
+            let mut item = ListItem::new(Line::from(vec![
                 Span::styled(marker, Style::default().fg(ACCENT)),
                 Span::styled(label, Style::default().fg(fg)),
-            ]))
+            ]));
+            if is_dragging {
+                item = item.style(Style::default().bg(ROW_SELECTED_BG).add_modifier(Modifier::BOLD));
+            } else if is_hovered {
+                item = item.style(Style::default().bg(ROW_HOVER_BG));
+            }
+            item
         })
         .collect();
 
@@ -359,7 +473,10 @@ fn render_queue_pane(
     let list = List::new(items)
         .block(
             Block::default()
-                .title(Span::styled(title, Style::default().fg(if focused { ACCENT } else { FG_MUTED })))
+                .title(Span::styled(
+                    title,
+                    Style::default().fg(if focused { ACCENT } else { FG_MUTED }),
+                ))
                 .borders(Borders::ALL)
                 .border_type(BorderType::Plain)
                 .border_style(pane_border_style(focused)),
@@ -373,10 +490,19 @@ fn render_queue_pane(
     frame.render_stateful_widget(list, area, &mut state.queue_state);
 }
 
+fn control_style(hovered: bool, active: bool) -> Style {
+    let fg = if hovered || active { ACCENT } else { FG_MUTED };
+    let mut style = Style::default().fg(fg);
+    if hovered {
+        style = style.bg(ROW_SELECTED_BG).add_modifier(Modifier::BOLD);
+    }
+    style
+}
+
 fn render_now_playing_bar(
     frame: &mut Frame,
     area: Rect,
-    state: &UiState,
+    state: &mut UiState,
     player: &Player,
     library: &Library,
 ) {
@@ -386,6 +512,14 @@ fn render_now_playing_bar(
         .border_style(Style::default().fg(BORDER_DIM));
     let inner = block.inner(area);
     frame.render_widget(block, area);
+
+    state.layout.progress_bar = Rect::default();
+    state.layout.volume_bar = Rect::default();
+    state.layout.btn_prev = Rect::default();
+    state.layout.btn_play_pause = Rect::default();
+    state.layout.btn_next = Rect::default();
+    state.layout.btn_shuffle = Rect::default();
+    state.layout.btn_repeat = Rect::default();
 
     if inner.height < 1 || inner.width < 10 {
         return;
@@ -422,40 +556,146 @@ fn render_now_playing_bar(
         None => "No track".to_string(),
     };
 
-    let mut badges: Vec<Span> = Vec::new();
-    if player.queue().shuffle() {
-        badges.push(Span::styled("SHF ", Style::default().fg(ACTIVE_BADGE)));
-    }
-    match player.queue().repeat() {
-        RepeatMode::Off => {}
-        RepeatMode::One => badges.push(Span::styled("RPT:1 ", Style::default().fg(ACTIVE_BADGE))),
-        RepeatMode::All => badges.push(Span::styled("RPT:all ", Style::default().fg(ACTIVE_BADGE))),
-    }
-    let rate = player.rate();
-    if (rate - 1.0).abs() > 0.01 {
-        badges.push(Span::styled(
-            format!("{rate:.2}x "),
-            Style::default().fg(ACTIVE_BADGE),
-        ));
-    }
-    let vol_text = format!("VOL {:>3.0}%", player.volume());
-    let badges_width: usize = badges.iter().map(|s| s.content.chars().count()).sum::<usize>()
-        + vol_text.chars().count();
-    badges.push(Span::styled(vol_text, Style::default().fg(FG_MUTED)));
+    // Build clickable right-side controls and volume bar.
+    let pp_label = if player.status() == PlaybackStatus::Playing {
+        "[⏸]"
+    } else {
+        "[▶]"
+    };
+    let prev_label = "[«]";
+    let next_label = "[»]";
+    let shf_label = "SHF";
+    let rpt_label = match player.queue().repeat() {
+        RepeatMode::Off => "RPT",
+        RepeatMode::One => "RPT:1",
+        RepeatMode::All => "RPT:all",
+    };
+    let vol_pct = player.volume().clamp(0.0, 100.0);
+    let vol_bar_len: usize = 8;
+    let filled_vol = ((vol_pct / 100.0) * vol_bar_len as f64).round() as usize;
+    let vol_bar_text = format!(
+        "{}{}",
+        "━".repeat(filled_vol),
+        "─".repeat(vol_bar_len.saturating_sub(filled_vol))
+    );
+    let vol_pct_text = format!(" {:>3.0}%", vol_pct);
 
-    let left_budget = (inner.width as usize).saturating_sub(badges_width + 3);
+    let show_vol_bar = inner.width >= 56;
+    let controls_width = prev_label.chars().count()
+        + 1
+        + pp_label.chars().count()
+        + 1
+        + next_label.chars().count()
+        + 2
+        + shf_label.chars().count()
+        + 1
+        + rpt_label.chars().count()
+        + if show_vol_bar {
+            2 + vol_bar_len + vol_pct_text.chars().count()
+        } else {
+            0
+        };
+
+    let controls_x = inner.x + inner.width.saturating_sub(controls_width as u16);
+    let mut cx = controls_x;
+    let cy = rows[0].y;
+
+    let place_btn = |cx: &mut u16, text: &str| -> Rect {
+        let w = text.chars().count() as u16;
+        let r = Rect::new(*cx, cy, w, 1);
+        *cx += w;
+        r
+    };
+
+    if inner.width >= 36 {
+        state.layout.btn_prev = place_btn(&mut cx, prev_label);
+        cx += 1;
+        state.layout.btn_play_pause = place_btn(&mut cx, pp_label);
+        cx += 1;
+        state.layout.btn_next = place_btn(&mut cx, next_label);
+        cx += 2;
+        state.layout.btn_shuffle = place_btn(&mut cx, shf_label);
+        cx += 1;
+        state.layout.btn_repeat = place_btn(&mut cx, rpt_label);
+        if show_vol_bar {
+            cx += 2;
+            state.layout.volume_bar = Rect::new(cx, cy, vol_bar_len as u16, 1);
+        }
+    }
+
+    let left_budget = if inner.width >= 36 {
+        (inner.width as usize).saturating_sub(controls_width + 4)
+    } else {
+        (inner.width as usize).saturating_sub(2)
+    };
     let left_text = truncate_to_width(&track_info, left_budget);
-    let gap = (inner.width as usize)
-        .saturating_sub(2) // icon + space
-        .saturating_sub(left_text.chars().count())
-        .saturating_sub(badges_width);
+    let gap = if inner.width >= 36 {
+        (inner.width as usize)
+            .saturating_sub(2)
+            .saturating_sub(left_text.chars().count())
+            .saturating_sub(controls_width)
+    } else {
+        0
+    };
 
+    let hovered = state.hovered;
     let mut top_spans = vec![
         Span::styled(format!("{icon} "), Style::default().fg(ACCENT)),
         Span::styled(left_text, Style::default().fg(FG_PRIMARY)),
         Span::raw(" ".repeat(gap)),
     ];
-    top_spans.extend(badges);
+
+    if inner.width >= 36 {
+        top_spans.push(Span::styled(
+            prev_label,
+            control_style(hovered == Some(HoverTarget::Control(ControlId::Prev)), false),
+        ));
+        top_spans.push(Span::raw(" "));
+        top_spans.push(Span::styled(
+            pp_label,
+            control_style(
+                hovered == Some(HoverTarget::Control(ControlId::PlayPause)),
+                player.status() == PlaybackStatus::Playing,
+            ),
+        ));
+        top_spans.push(Span::raw(" "));
+        top_spans.push(Span::styled(
+            next_label,
+            control_style(hovered == Some(HoverTarget::Control(ControlId::Next)), false),
+        ));
+        top_spans.push(Span::raw("  "));
+        top_spans.push(Span::styled(
+            shf_label,
+            control_style(
+                hovered == Some(HoverTarget::Control(ControlId::Shuffle)),
+                player.queue().shuffle(),
+            ),
+        ));
+        top_spans.push(Span::raw(" "));
+        top_spans.push(Span::styled(
+            rpt_label,
+            control_style(
+                hovered == Some(HoverTarget::Control(ControlId::Repeat)),
+                player.queue().repeat() != RepeatMode::Off,
+            ),
+        ));
+        if show_vol_bar {
+            let vol_hovered = hovered == Some(HoverTarget::VolumeBar);
+            top_spans.push(Span::raw("  "));
+            top_spans.push(Span::styled(
+                vol_bar_text,
+                Style::default()
+                    .fg(if vol_hovered { ACCENT } else { ACTIVE_BADGE })
+                    .bg(if vol_hovered {
+                        ROW_SELECTED_BG
+                    } else {
+                        Color::Reset
+                    }),
+            ));
+            top_spans.push(Span::styled(vol_pct_text, Style::default().fg(FG_MUTED)));
+        }
+    }
+
     frame.render_widget(Paragraph::new(Line::from(top_spans)), rows[0]);
 
     // Progress line.
@@ -488,13 +728,28 @@ fn render_now_playing_bar(
             ])
             .split(rows[1]);
 
+        state.layout.progress_bar = prog_cols[1];
+
         frame.render_widget(
             Paragraph::new(format_time(pos)).style(Style::default().fg(FG_MUTED)),
             prog_cols[0],
         );
+        let prog_hovered = hovered == Some(HoverTarget::ProgressBar);
         let gauge = LineGauge::default()
-            .filled_style(Style::default().fg(ACCENT))
-            .unfilled_style(Style::default().fg(BORDER_DIM))
+            .filled_style(
+                Style::default()
+                    .fg(ACCENT)
+                    .add_modifier(if prog_hovered {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            )
+            .unfilled_style(Style::default().fg(if prog_hovered {
+                FG_MUTED
+            } else {
+                BORDER_DIM
+            }))
             .ratio(ratio)
             .label("");
         frame.render_widget(gauge, prog_cols[1]);
@@ -532,7 +787,7 @@ fn render_help_overlay(frame: &mut Frame, area: Rect) {
         ("j / k, ↑ / ↓", "Move selection"),
         ("g / G", "Jump to top / bottom"),
         ("Tab", "Switch Library / Queue"),
-        ("Enter", "Play selected track"),
+        ("Enter / 2xClick", "Play selected track"),
         ("Space", "Play / pause"),
         ("x", "Stop playback"),
         ("h / l, ← / →", "Seek -5s / +5s"),
@@ -541,7 +796,7 @@ fn render_help_overlay(frame: &mut Frame, area: Rect) {
         ("[ / ]", "Playback rate down / up"),
         ("s / r", "Toggle shuffle / cycle repeat"),
         ("a / d", "Add to queue / remove from queue"),
-        ("J / K", "Move queue item down / up"),
+        ("J / K, Drag", "Reorder queue items"),
         ("/", "Search library"),
         ("Esc", "Close search / help"),
         ("? / q", "Toggle help / quit"),
@@ -551,7 +806,7 @@ fn render_help_overlay(frame: &mut Frame, area: Rect) {
         .iter()
         .map(|(k, desc)| {
             Line::from(vec![
-                Span::styled(format!("  {k:<14}"), Style::default().fg(ACCENT)),
+                Span::styled(format!("  {k:<16}"), Style::default().fg(ACCENT)),
                 Span::styled(*desc, Style::default().fg(FG_PRIMARY)),
             ])
         })

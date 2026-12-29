@@ -12,10 +12,10 @@ use anyhow::{Result, bail};
 use clap::Parser;
 use crossterm::event::{self, Event};
 
-use crate::input::{Action, InputMode, map_key_event};
+use crate::input::{Action, InputMode, MouseAction, MouseState, map_key_event};
 use crate::library::Library;
 use crate::player::{PlaybackStatus, Player, PlayerEvent};
-use crate::ui::{FocusPane, TerminalGuard, UiState};
+use crate::ui::{ControlId, FocusPane, TerminalGuard, UiState};
 
 #[derive(Debug, Parser)]
 #[command(name = "reverie", version, about = "Minimal CLI/TUI music player")]
@@ -23,6 +23,39 @@ struct Cli {
     /// One or more audio files or directories
     #[arg(required = true)]
     paths: Vec<PathBuf>,
+}
+
+fn effective_duration(player: &Player, library: &Library) -> f64 {
+    let mpv_dur = player.duration();
+    if mpv_dur > 0.0 {
+        mpv_dur
+    } else {
+        player
+            .queue()
+            .current_path()
+            .and_then(|p| library.get_by_path(p))
+            .map(|t| t.duration_secs())
+            .unwrap_or(0.0)
+    }
+}
+
+fn play_library_row(player: &mut Player, library: &Library, ui: &mut UiState, row_idx: usize) {
+    let Some(&lib_idx) = ui.filtered_library.get(row_idx) else {
+        return;
+    };
+    let Some(track) = library.tracks().get(lib_idx) else {
+        return;
+    };
+    if let Some(qpos) = player.queue().items().iter().position(|p| p == &track.path) {
+        let _ = player.play_index(qpos);
+        ui.queue_state.select(Some(qpos));
+    } else {
+        let _ = player.add_to_queue(track.path.clone());
+        let last = player.queue().len().saturating_sub(1);
+        let _ = player.play_index(last);
+        ui.queue_state.select(Some(last));
+    }
+    ui.status_message = None;
 }
 
 fn handle_action(
@@ -69,24 +102,8 @@ fn handle_action(
         Action::PlaySelected => {
             match ui.focus {
                 FocusPane::Library => {
-                    if let Some(lib_idx) = ui.selected_library_track_index() {
-                        if let Some(track) = library.tracks().get(lib_idx) {
-                            if let Some(qpos) = player
-                                .queue()
-                                .items()
-                                .iter()
-                                .position(|p| p == &track.path)
-                            {
-                                let _ = player.play_index(qpos);
-                                ui.queue_state.select(Some(qpos));
-                            } else {
-                                let _ = player.add_to_queue(track.path.clone());
-                                let last = player.queue().len().saturating_sub(1);
-                                let _ = player.play_index(last);
-                                ui.queue_state.select(Some(last));
-                            }
-                            ui.status_message = None;
-                        }
+                    if let Some(row_idx) = ui.library_state.selected() {
+                        play_library_row(player, library, ui, row_idx);
                     }
                 }
                 FocusPane::Queue => {
@@ -246,6 +263,106 @@ fn handle_action(
     Ok(false)
 }
 
+fn handle_mouse_action(
+    action: MouseAction,
+    player: &mut Player,
+    library: &Library,
+    ui: &mut UiState,
+) {
+    match action {
+        MouseAction::None => {}
+        MouseAction::DismissOverlay => {
+            ui.mode = InputMode::Normal;
+            ui.dirty = true;
+        }
+        MouseAction::SelectLibrary(idx) => {
+            ui.focus = FocusPane::Library;
+            ui.library_state.select(Some(idx));
+            ui.dirty = true;
+        }
+        MouseAction::PlayLibrary(idx) => {
+            ui.focus = FocusPane::Library;
+            ui.library_state.select(Some(idx));
+            play_library_row(player, library, ui, idx);
+            ui.dirty = true;
+        }
+        MouseAction::SelectQueue(idx) => {
+            ui.focus = FocusPane::Queue;
+            ui.queue_state.select(Some(idx));
+            ui.dirty = true;
+        }
+        MouseAction::PlayQueue(idx) => {
+            ui.focus = FocusPane::Queue;
+            ui.queue_state.select(Some(idx));
+            let _ = player.play_index(idx);
+            ui.status_message = None;
+            ui.dirty = true;
+        }
+        MouseAction::ReorderQueue { from, to } => {
+            if player.reorder_queue(from, to).unwrap_or(false) {
+                ui.queue_state.select(Some(to));
+                ui.dirty = true;
+            }
+        }
+        MouseAction::SeekRatio(ratio) => {
+            let dur = effective_duration(player, library);
+            if dur > 0.0 {
+                let _ = player.seek_absolute(dur * ratio.clamp(0.0, 1.0));
+                ui.dirty = true;
+            }
+        }
+        MouseAction::SetVolumeRatio(ratio) => {
+            let target = (ratio.clamp(0.0, 1.0) * 100.0).round();
+            if let Ok(vol) = player.set_volume(target) {
+                ui.status_message = Some(format!("Volume: {vol:.0}%"));
+            }
+            ui.dirty = true;
+        }
+        MouseAction::ScrollLibrary(delta) => {
+            ui.scroll_library(delta);
+            ui.dirty = true;
+        }
+        MouseAction::ScrollQueue(delta) => {
+            ui.scroll_queue(player.queue().len(), delta);
+            ui.dirty = true;
+        }
+        MouseAction::ClickControl(ctrl) => {
+            match ctrl {
+                ControlId::Prev => {
+                    let _ = player.prev_track();
+                    ui.status_message = None;
+                }
+                ControlId::PlayPause => {
+                    let _ = player.toggle_pause();
+                }
+                ControlId::Next => {
+                    if let Ok(None) = player.next_track() {
+                        ui.status_message = Some("End of queue".to_string());
+                    } else {
+                        ui.status_message = None;
+                    }
+                }
+                ControlId::Shuffle => {
+                    if let Ok(on) = player.toggle_shuffle() {
+                        ui.status_message =
+                            Some(format!("Shuffle: {}", if on { "on" } else { "off" }));
+                    }
+                }
+                ControlId::Repeat => {
+                    if let Ok(mode) = player.cycle_repeat() {
+                        ui.status_message = Some(format!("Repeat: {mode}"));
+                    }
+                }
+            }
+            ui.dirty = true;
+        }
+        MouseAction::HoverChanged(next) => {
+            ui.hovered = next;
+            ui.dirty = true;
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
@@ -265,6 +382,7 @@ fn main() -> Result<()> {
 
     let mut guard = TerminalGuard::enter()?;
     let mut ui = UiState::new(library.len(), player.queue().len());
+    let mut mouse = MouseState::default();
 
     if let Err(err) = player.load_and_play_current() {
         ui.status_message = Some(format!("Playback error: {err}"));
@@ -288,6 +406,25 @@ fn main() -> Result<()> {
                     if handle_action(action, &mut player, &library, &mut ui)? {
                         break;
                     }
+                }
+                Event::Mouse(mouse_event) => {
+                    let action = mouse.handle_mouse_event(
+                        mouse_event,
+                        &ui.layout,
+                        ui.library_state.offset(),
+                        ui.filtered_library.len(),
+                        ui.queue_state.offset(),
+                        player.queue().len(),
+                        ui.mode,
+                        ui.hovered,
+                        Instant::now(),
+                    );
+                    let next_drag = mouse.dragging_queue_index();
+                    if ui.dragging_queue_index != next_drag {
+                        ui.dragging_queue_index = next_drag;
+                        ui.dirty = true;
+                    }
+                    handle_mouse_action(action, &mut player, &library, &mut ui);
                 }
                 Event::Resize(_, _) => {
                     ui.dirty = true;
