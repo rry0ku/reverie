@@ -69,6 +69,7 @@ pub enum ExCommand {
     TrackInfo,
     TagEdit,
     Browse,
+    Reset,
 }
 
 /// One completion candidate shown in the wildmenu / ghost text.
@@ -312,6 +313,7 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, String> {
         "info" => Ok(ExCommand::TrackInfo),
         "tag" | "tags" | "edit" => Ok(ExCommand::TagEdit),
         "browse" | "open" => Ok(ExCommand::Browse),
+        "reset" | "factory-reset" | "wipe" => Ok(ExCommand::Reset),
         _ => Err(format!("unknown command: {cmd_raw}")),
     }
 }
@@ -363,6 +365,7 @@ const BASE_COMMANDS: &[(&str, &str)] = &[
     ("info", "track info & cover art"),
     ("tag", "edit track tags"),
     ("browse", "browse folders"),
+    ("reset", "reset player & delete all cache/data"),
     ("home", "return to home screen"),
     ("help", "show keybindings"),
     ("quit", "quit reverie"),
@@ -469,6 +472,8 @@ mod tests {
             parse_ex_command("theme nord"),
             Ok(ExCommand::ThemeApply("nord".to_string()))
         );
+        assert_eq!(parse_ex_command("reset"), Ok(ExCommand::Reset));
+        assert_eq!(parse_ex_command(":wipe"), Ok(ExCommand::Reset));
     }
 
     #[test]

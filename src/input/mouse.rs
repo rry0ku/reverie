@@ -96,6 +96,7 @@ impl MouseState {
                         | InputMode::TagEdit
                         | InputMode::CommandPalette
                         | InputMode::CommandLine
+                        | InputMode::ResetConfirm
                 ) {
                     self.drag = DragState::None;
                     return MouseAction::DismissOverlay;
@@ -218,6 +219,7 @@ impl MouseState {
                         | InputMode::TagEdit
                         | InputMode::CommandPalette
                         | InputMode::CommandLine
+                        | InputMode::ResetConfirm
                 ) {
                     None
                 } else {

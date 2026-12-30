@@ -125,7 +125,7 @@ Press `:` to open the floating top-center Vim command bar (all regular single-ke
 - **Views & Sorting:** `:all`, `:artists`, `:albums`, `:genres`, `:fav`, `:history`, `:sort artist|title|album|time|recent|file`, `:rescan`
 - **Audio & Visuals:** `:zen`, `:viz`, `:viz fps 60`, `:wave`, `:chameleon`, `:eq [preset]`, `:rg off|track|album`, `:sleep 30m|eot|off`, `:xfade 4`, `:device`
 - **Themes & Playlists:** `:theme [name]`, `:pl load|save|del <name>`, `:pl export`, `:pl import`
-- **App:** `:lyrics`, `:info`, `:tag`, `:browse`, `:home`, `:help` (`:h`), `:q` (`:quit`)
+- **App:** `:lyrics`, `:info`, `:tag`, `:browse`, `:reset`, `:home`, `:help` (`:h`), `:q` (`:quit`)
 
 ## Mouse Controls
 

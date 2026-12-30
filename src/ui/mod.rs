@@ -14,7 +14,7 @@ use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph,
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap,
 };
 
 use crate::config::playlists::PlaylistFile;
@@ -335,6 +335,9 @@ pub struct UiState {
     pub cmd_history_idx: Option<usize>,
     pub cmd_suggestions: Vec<ExSuggestion>,
     pub cmd_selected: Option<usize>,
+    pub cmd_menu_offset: usize,
+    pub reset_confirm_step: u8,
+    pub just_reset: bool,
     pub dragging_queue_index: Option<usize>,
     pub dirty: bool,
 }
@@ -433,9 +436,20 @@ impl UiState {
             cmd_history_idx: None,
             cmd_suggestions: Vec::new(),
             cmd_selected: None,
+            cmd_menu_offset: 0,
+            reset_confirm_step: 0,
+            just_reset: false,
             dragging_queue_index: None,
             dirty: true,
         }
+    }
+
+    pub fn reset_to_defaults(&mut self) {
+        let placed = self.native_art_placed.take();
+        let proto = self.image_protocol;
+        *self = Self::new(0, 0);
+        self.native_art_placed = placed;
+        self.image_protocol = proto;
     }
 
     pub fn is_browsing_categories(&self) -> bool {
@@ -480,6 +494,7 @@ impl UiState {
             PaletteItem { label: "Browse Folder".into(), hint: "o".into(), kind: PaletteAction::Run(Action::OpenBrowser) },
             PaletteItem { label: "Open Playlists".into(), hint: "P".into(), kind: PaletteAction::Run(Action::OpenPlaylists) },
             PaletteItem { label: "Open Themes".into(), hint: "t".into(), kind: PaletteAction::Run(Action::OpenThemes) },
+            PaletteItem { label: "Reset Player & Delete All Cache/Data".into(), hint: ":reset".into(), kind: PaletteAction::Run(Action::OpenResetConfirm) },
             PaletteItem { label: "Go Home".into(), hint: "H".into(), kind: PaletteAction::Run(Action::GoHome) },
             PaletteItem { label: "Help / Keybindings".into(), hint: "?".into(), kind: PaletteAction::Run(Action::ToggleHelp) },
             PaletteItem { label: "Quit Reverie".into(), hint: "q".into(), kind: PaletteAction::Run(Action::Quit) },
@@ -1030,6 +1045,7 @@ pub fn render(frame: &mut Frame, state: &mut UiState, player: &Player, library: 
         InputMode::TagEdit => render_tag_editor_overlay(frame, area, state),
         InputMode::CommandPalette => render_command_palette_overlay(frame, area, state),
         InputMode::CommandLine => render_command_line_bar(frame, area, state),
+        InputMode::ResetConfirm => render_reset_confirm_overlay(frame, area, state),
         _ => {}
     }
 }
@@ -3632,6 +3648,106 @@ fn render_command_palette_overlay(frame: &mut Frame, area: Rect, state: &mut UiS
     frame.render_stateful_widget(list, chunks[2], &mut state.palette_state);
 }
 
+fn render_reset_confirm_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) {
+    let w = 64u16.min(area.width.saturating_sub(2));
+    let h = 10u16.min(area.height.saturating_sub(2));
+    if w < 24 || h < 7 {
+        return;
+    }
+    let modal = Rect::new(
+        area.x + (area.width.saturating_sub(w)) / 2,
+        area.y + (area.height.saturating_sub(h)) / 2,
+        w,
+        h,
+    );
+    state.layout.overlay_rect = modal;
+    frame.render_widget(Clear, modal);
+
+    let step = state.reset_confirm_step;
+    let (title, border_color, lines) = if step < 2 {
+        (
+            " reset reverie · step 1/2 ",
+            state.theme.c_border(),
+            vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    "Reset player and delete all cache, config & data?",
+                    Style::default()
+                        .fg(state.theme.c_ink_primary())
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    "Clears index, covers, waveforms, themes & playlists.",
+                    Style::default().fg(state.theme.c_ink_muted()),
+                )),
+                Line::from(Span::styled(
+                    "(Your music files are never touched.)",
+                    Style::default()
+                        .fg(state.theme.c_ink_muted())
+                        .add_modifier(Modifier::ITALIC),
+                )),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled("y / Enter", Style::default().fg(state.theme.c_accent())),
+                    Span::styled(" continue   ·   ", Style::default().fg(state.theme.c_ink_muted())),
+                    Span::styled("n / Esc", Style::default().fg(state.theme.c_ink_primary())),
+                    Span::styled(" cancel", Style::default().fg(state.theme.c_ink_muted())),
+                ]),
+            ],
+        )
+    } else {
+        (
+            " confirm reset · step 2/2 ",
+            state.theme.c_accent(),
+            vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    "Are you sure? This cannot be undone.",
+                    Style::default()
+                        .fg(state.theme.c_accent())
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    "All reverie caches, settings & playlists will be deleted.",
+                    Style::default().fg(state.theme.c_ink_primary()),
+                )),
+                Line::from(""),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled(
+                        "y / Enter",
+                        Style::default()
+                            .fg(state.theme.c_accent())
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(" YES, RESET NOW   ·   ", Style::default().fg(state.theme.c_ink_muted())),
+                    Span::styled("n / Esc", Style::default().fg(state.theme.c_ink_primary())),
+                    Span::styled(" cancel", Style::default().fg(state.theme.c_ink_muted())),
+                ]),
+            ],
+        )
+    };
+
+    let block = Block::default()
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(border_color)
+                .add_modifier(Modifier::ITALIC),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color));
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .alignment(Alignment::Center)
+            .wrap(Wrap { trim: true }),
+        inner,
+    );
+}
+
 fn render_command_line_bar(frame: &mut Frame, area: Rect, state: &mut UiState) {
     if area.height < 3 || area.width < 12 {
         return;
@@ -3659,13 +3775,15 @@ fn render_command_line_bar(frame: &mut Frame, area: Rect, state: &mut UiState) {
 
     let ghost = if !state.cmd_input.is_empty() {
         let lower_in = state.cmd_input.to_lowercase();
+        let input_chars = state.cmd_input.chars().count();
         state
             .cmd_suggestions
             .first()
             .and_then(|s| {
                 let cmd_lower = s.command.to_lowercase();
-                if cmd_lower.starts_with(&lower_in) && s.command.len() > state.cmd_input.len() {
-                    Some(s.command[state.cmd_input.len()..].to_string())
+                let cmd_chars = s.command.chars().count();
+                if cmd_lower.starts_with(&lower_in) && cmd_chars > input_chars {
+                    Some(s.command.chars().skip(input_chars).collect::<String>())
                 } else {
                     None
                 }
@@ -3722,8 +3840,19 @@ fn render_command_line_bar(frame: &mut Frame, area: Rect, state: &mut UiState) {
 
         let w = inner.width as usize;
         let sel = state.cmd_selected;
-        let mut lines = Vec::with_capacity(menu_rows as usize);
-        for (i, s) in state.cmd_suggestions.iter().take(menu_rows as usize).enumerate() {
+        let visible = menu_rows as usize;
+        let scroll_start = sel
+            .map(|s| s.saturating_sub(visible.saturating_sub(1)))
+            .unwrap_or(0);
+        state.cmd_menu_offset = scroll_start;
+        let mut lines = Vec::with_capacity(visible);
+        for (i, s) in state
+            .cmd_suggestions
+            .iter()
+            .enumerate()
+            .skip(scroll_start)
+            .take(visible)
+        {
             let is_sel = sel == Some(i);
             let dw = display_width(&s.desc);
             let cw = w.saturating_sub(dw + 3);
@@ -3763,6 +3892,7 @@ fn render_command_line_bar(frame: &mut Frame, area: Rect, state: &mut UiState) {
     } else {
         state.layout.overlay_list_inner = Rect::default();
         state.layout.overlay_rect = bar_rect;
+        state.cmd_menu_offset = 0;
     }
 }
 
@@ -3947,6 +4077,7 @@ mod tests {
             (90, 24, Screen::Player, false, false, InputMode::TagEdit),
             (90, 24, Screen::Player, false, false, InputMode::CommandPalette),
             (90, 24, Screen::Player, false, false, InputMode::CommandLine),
+            (90, 24, Screen::Player, false, false, InputMode::ResetConfirm),
         ] {
             state.screen = screen;
             state.show_queue = show_q;

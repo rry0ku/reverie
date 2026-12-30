@@ -31,6 +31,7 @@ pub enum InputMode {
     TagEdit,
     CommandPalette,
     CommandLine,
+    ResetConfirm,
 }
 
 /// High-level user actions produced by keyboard input.
@@ -144,6 +145,8 @@ pub enum Action {
     CmdHistoryUp,
     CmdHistoryDown,
     CmdSubmit,
+    OpenResetConfirm,
+    ConfirmReset,
     ToggleHelp,
     None,
 }
@@ -224,6 +227,7 @@ pub fn map_key_event_with_overrides(
     if key.modifiers.contains(KeyModifiers::CONTROL)
         && matches!(key.code, KeyCode::Char('p'))
         && mode != InputMode::CommandPalette
+        && mode != InputMode::ResetConfirm
     {
         return Action::OpenCommandPalette;
     }
@@ -395,6 +399,13 @@ pub fn map_key_event_with_overrides(
                     && !key.modifiers.contains(KeyModifiers::ALT) =>
             {
                 Action::TagChar(c)
+            }
+            _ => Action::None,
+        },
+        InputMode::ResetConfirm => match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => Action::ConfirmReset,
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') => {
+                Action::CloseOverlay
             }
             _ => Action::None,
         },
@@ -660,6 +671,26 @@ mod tests {
         assert_eq!(
             map_key_event(key(KeyCode::Right), InputMode::Equalizer),
             Action::EqGainUp
+        );
+    }
+
+    #[test]
+    fn reset_confirm_maps_yes_and_no_keys() {
+        assert_eq!(
+            map_key_event(key(KeyCode::Char('y')), InputMode::ResetConfirm),
+            Action::ConfirmReset
+        );
+        assert_eq!(
+            map_key_event(key(KeyCode::Enter), InputMode::ResetConfirm),
+            Action::ConfirmReset
+        );
+        assert_eq!(
+            map_key_event(key(KeyCode::Char('n')), InputMode::ResetConfirm),
+            Action::CloseOverlay
+        );
+        assert_eq!(
+            map_key_event(key(KeyCode::Esc), InputMode::ResetConfirm),
+            Action::CloseOverlay
         );
     }
 }

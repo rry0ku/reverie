@@ -7,7 +7,15 @@ mod ui;
 
 use std::env;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+struct BgScan {
+    started_empty: bool,
+    cancel: Arc<AtomicBool>,
+    rx: std::sync::mpsc::Receiver<Result<Library>>,
+}
 
 use anyhow::Result;
 use crossterm::event::{self, Event, MouseButton, MouseEventKind};
@@ -255,6 +263,7 @@ fn action_mutates_player_state(action: &Action) -> bool {
             | Action::ThemeHexBackspace
             | Action::ThemeHexConfirm
             | Action::GoHome
+            | Action::OpenResetConfirm
             | Action::BrowseSearchOpen
             | Action::BrowseSearchChar(_)
             | Action::BrowseSearchBackspace
@@ -367,7 +376,7 @@ fn load_paths_into_app(
     ui: &mut UiState,
     active_paths: &mut Vec<PathBuf>,
     resume_session: Option<&SessionState>,
-    bg_scan_rx: &mut Option<(bool, std::sync::mpsc::Receiver<Result<Library>>)>,
+    bg_scan_rx: &mut Option<BgScan>,
 ) -> Option<f64> {
     if !paths.iter().any(|p| p.exists()) {
         ui.set_status("could not scan path");
@@ -425,12 +434,19 @@ fn load_paths_into_app(
     }
     ui.dirty = true;
 
-    let rx = Library::spawn_background_scan(
+    if let Some(prev) = bg_scan_rx.take() {
+        prev.cancel.store(true, Ordering::Relaxed);
+    }
+    let (cancel, rx) = Library::spawn_background_scan(
         paths.to_vec(),
         config::library_cache_path(),
         config::cover_cache_dir(),
     );
-    *bg_scan_rx = Some((started_empty, rx));
+    *bg_scan_rx = Some(BgScan {
+        started_empty,
+        cancel,
+        rx,
+    });
 
     pending_seek
 }
@@ -599,7 +615,7 @@ fn activate_home_item(
     ui: &mut UiState,
     active_paths: &mut Vec<PathBuf>,
     pending_seek: &mut Option<f64>,
-    bg_scan_rx: &mut Option<(bool, std::sync::mpsc::Receiver<Result<Library>>)>,
+    bg_scan_rx: &mut Option<BgScan>,
 ) -> bool {
     match item {
         HomeItem::Resume => {
@@ -660,7 +676,7 @@ fn handle_action(
     cfg: &mut AppConfig,
     favorites: &mut FavoritesStore,
     sleep_timer: &mut SleepTimer,
-    bg_scan_rx: &mut Option<(bool, std::sync::mpsc::Receiver<Result<Library>>)>,
+    bg_scan_rx: &mut Option<BgScan>,
 ) -> Result<bool> {
     if ui.screen == Screen::Home && ui.mode == InputMode::Normal {
         match action {
@@ -1051,12 +1067,19 @@ fn handle_action(
             } else {
                 ui.scanning = true;
                 ui.set_status("rescanning library…");
-                let rx = Library::spawn_background_scan(
+                if let Some(prev) = bg_scan_rx.take() {
+                    prev.cancel.store(true, Ordering::Relaxed);
+                }
+                let (cancel, rx) = Library::spawn_background_scan(
                     paths,
                     config::library_cache_path(),
                     config::cover_cache_dir(),
                 );
-                *bg_scan_rx = Some((library.is_empty(), rx));
+                *bg_scan_rx = Some(BgScan {
+                    started_empty: library.is_empty(),
+                    cancel,
+                    rx,
+                });
             }
             ui.dirty = true;
         }
@@ -1710,6 +1733,53 @@ fn handle_action(
             sync_visualizer(visualizer, ui);
             ui.dirty = true;
         }
+        Action::OpenResetConfirm => {
+            ui.reset_confirm_step = 1;
+            ui.mode = InputMode::ResetConfirm;
+            ui.dirty = true;
+        }
+        Action::ConfirmReset => {
+            if ui.reset_confirm_step < 2 {
+                ui.reset_confirm_step = 2;
+                ui.dirty = true;
+            } else {
+                let _ = player.stop();
+                player.queue_mut().clear();
+                player.queue_mut().set_shuffle(false);
+                player.queue_mut().set_repeat(player::RepeatMode::Off);
+                player.clear_ab_loop();
+                player.set_volume_multiplier(1.0);
+                let _ = player.set_volume(100.0);
+                let _ = player.set_rate(1.0);
+                if player.is_muted() {
+                    let _ = player.toggle_mute();
+                }
+                let _ = player.set_replaygain(config::settings::ReplayGainMode::Off);
+                let _ = player.apply_equalizer(&[0i8; 5]);
+
+                if let Some(prev) = bg_scan_rx.take() {
+                    prev.cancel.store(true, Ordering::Relaxed);
+                }
+                config::reset_all_data();
+
+                *library = Library::default();
+                active_paths.clear();
+                *pending_seek = None;
+                *cfg = AppConfig::default();
+                *favorites = FavoritesStore::default();
+                *sleep_timer = SleepTimer::Off;
+
+                ui.reset_to_defaults();
+                ui.just_reset = true;
+                let (items, resume_label) = build_home_items(None);
+                ui.home_items = items;
+                ui.home_resume_label = resume_label;
+                sync_visualizer(visualizer, ui);
+                ui.set_status("reverie reset — all cache and data deleted");
+                ui.dirty = true;
+                mpris.sync_state(build_mpris_snapshot(player, library, ui));
+            }
+        }
         Action::BrowserEnter => {
             if let Some(entry) = ui.selected_browser_entry().cloned() {
                 match entry.kind {
@@ -1888,6 +1958,10 @@ fn handle_action(
                 | InputMode::TagEdit
                 | InputMode::CommandPalette
                 | InputMode::CommandLine => {
+                    ui.mode = InputMode::Normal;
+                }
+                InputMode::ResetConfirm => {
+                    ui.reset_confirm_step = 0;
                     ui.mode = InputMode::Normal;
                 }
                 InputMode::Themes => {
@@ -2237,7 +2311,7 @@ fn execute_ex_command(
     cfg: &mut AppConfig,
     favorites: &mut FavoritesStore,
     sleep_timer: &mut SleepTimer,
-    bg_scan_rx: &mut Option<(bool, std::sync::mpsc::Receiver<Result<Library>>)>,
+    bg_scan_rx: &mut Option<BgScan>,
 ) -> Result<bool> {
     let mut dispatch = |a: Action| {
         handle_action(
@@ -2259,6 +2333,7 @@ fn execute_ex_command(
     match cmd {
         ExCommand::Quit => return Ok(true),
         ExCommand::Home => return dispatch(Action::GoHome),
+        ExCommand::Reset => return dispatch(Action::OpenResetConfirm),
         ExCommand::Help => return dispatch(Action::ToggleHelp),
         ExCommand::Play => {
             let _ = player.play();
@@ -2558,7 +2633,7 @@ fn main() -> Result<()> {
 
     let mut active_paths: Vec<PathBuf> = Vec::new();
     let mut pending_resume_seek: Option<f64> = None;
-    let mut bg_scan_rx: Option<(bool, std::sync::mpsc::Receiver<Result<Library>>)> = None;
+    let mut bg_scan_rx: Option<BgScan> = None;
     let mut palette_cache: std::collections::HashMap<PathBuf, ((u8, u8, u8), (u8, u8, u8))> =
         std::collections::HashMap::new();
     let mut palette_rx: Option<(
@@ -2726,6 +2801,7 @@ fn main() -> Result<()> {
                             | InputMode::TagEdit
                             | InputMode::CommandPalette
                             | InputMode::CommandLine
+                            | InputMode::ResetConfirm
                             | InputMode::Help
                     ) {
                         match mouse_event.kind {
@@ -2744,6 +2820,10 @@ fn main() -> Result<()> {
                                             if let Some(prev) = ui.theme_before_menu.take() {
                                                 ui.theme = prev;
                                             }
+                                            InputMode::Normal
+                                        }
+                                        InputMode::ResetConfirm => {
+                                            ui.reset_confirm_step = 0;
                                             InputMode::Normal
                                         }
                                         _ => InputMode::Normal,
@@ -2898,7 +2978,8 @@ fn main() -> Result<()> {
                                 } else if ui.mode == InputMode::CommandLine
                                     && rect_contains(ui.layout.overlay_list_inner, col, row)
                                 {
-                                    let idx = (row - ui.layout.overlay_list_inner.y) as usize;
+                                    let idx = ui.cmd_menu_offset
+                                        + (row - ui.layout.overlay_list_inner.y) as usize;
                                     if let Some(sug) = ui.cmd_suggestions.get(idx).cloned() {
                                         ui.cmd_input = sug.command;
                                         ui.cmd_selected = Some(idx);
@@ -2977,32 +3058,23 @@ fn main() -> Result<()> {
                                 if matches!(ui.mode, InputMode::Browse | InputMode::BrowseSearch) {
                                     ui.scroll_browser(-3);
                                     ui.dirty = true;
-                                } else if ui.mode == InputMode::CommandLine
-                                    && rect_contains(ui.layout.overlay_list_inner, col, row)
-                                {
-                                    let idx = (row - ui.layout.overlay_list_inner.y) as usize;
-                                    if let Some(sug) = ui.cmd_suggestions.get(idx).cloned() {
-                                        ui.cmd_input = sug.command;
-                                        ui.cmd_selected = Some(idx);
-                                        if handle_action(
-                                            Action::CmdSubmit,
-                                            &mut player,
-                                            &mut library,
-                                            &mut ui,
-                                            &mut mpris,
-                                            &mut visualizer,
-                                            &mut active_paths,
-                                            &mut pending_resume_seek,
-                                            &mut app_config,
-                                            &mut favorites,
-                                            &mut sleep_timer,
-                                            &mut bg_scan_rx,
-                                        )? {
-                                            quit = true;
-                                            break;
-                                        }
-                                        sync_visualizer(&mut visualizer, &ui);
-                                        state_changed = true;
+                                } else if ui.mode == InputMode::CommandLine {
+                                    if !ui.cmd_suggestions.is_empty() {
+                                        let len = ui.cmd_suggestions.len();
+                                        let prev = match ui.cmd_selected {
+                                            Some(0) | None => len - 1,
+                                            Some(i) => i - 1,
+                                        };
+                                        ui.cmd_selected = Some(prev);
+                                        ui.cmd_input = ui.cmd_suggestions[prev].command.clone();
+                                        ui.dirty = true;
+                                    }
+                                } else if ui.mode == InputMode::CommandPalette {
+                                    if !ui.palette_filtered.is_empty() {
+                                        let cur = ui.palette_state.selected().unwrap_or(0);
+                                        let next = cur.saturating_sub(1);
+                                        ui.palette_state.select(Some(next));
+                                        ui.dirty = true;
                                     }
                                 } else if ui.mode == InputMode::Playlists {
                                     ui.scroll_playlists(-3);
@@ -3039,32 +3111,22 @@ fn main() -> Result<()> {
                                 if matches!(ui.mode, InputMode::Browse | InputMode::BrowseSearch) {
                                     ui.scroll_browser(3);
                                     ui.dirty = true;
-                                } else if ui.mode == InputMode::CommandLine
-                                    && rect_contains(ui.layout.overlay_list_inner, col, row)
-                                {
-                                    let idx = (row - ui.layout.overlay_list_inner.y) as usize;
-                                    if let Some(sug) = ui.cmd_suggestions.get(idx).cloned() {
-                                        ui.cmd_input = sug.command;
-                                        ui.cmd_selected = Some(idx);
-                                        if handle_action(
-                                            Action::CmdSubmit,
-                                            &mut player,
-                                            &mut library,
-                                            &mut ui,
-                                            &mut mpris,
-                                            &mut visualizer,
-                                            &mut active_paths,
-                                            &mut pending_resume_seek,
-                                            &mut app_config,
-                                            &mut favorites,
-                                            &mut sleep_timer,
-                                            &mut bg_scan_rx,
-                                        )? {
-                                            quit = true;
-                                            break;
-                                        }
-                                        sync_visualizer(&mut visualizer, &ui);
-                                        state_changed = true;
+                                } else if ui.mode == InputMode::CommandLine {
+                                    if !ui.cmd_suggestions.is_empty() {
+                                        let next = match ui.cmd_selected {
+                                            Some(i) => (i + 1) % ui.cmd_suggestions.len(),
+                                            None => 0,
+                                        };
+                                        ui.cmd_selected = Some(next);
+                                        ui.cmd_input = ui.cmd_suggestions[next].command.clone();
+                                        ui.dirty = true;
+                                    }
+                                } else if ui.mode == InputMode::CommandPalette {
+                                    if !ui.palette_filtered.is_empty() {
+                                        let cur = ui.palette_state.selected().unwrap_or(0);
+                                        let max = ui.palette_filtered.len() - 1;
+                                        ui.palette_state.select(Some((cur + 1).min(max)));
+                                        ui.dirty = true;
                                     }
                                 } else if ui.mode == InputMode::Playlists {
                                     ui.scroll_playlists(3);
@@ -3325,6 +3387,13 @@ fn main() -> Result<()> {
             }
         }
 
+        if ui.just_reset {
+            ui.just_reset = false;
+            waveform_loader.reset();
+            palette_cache.clear();
+            palette_rx = None;
+        }
+
         if let Some((path, bars)) = waveform_loader.try_recv() {
             if player.queue().current_path() == Some(path.as_path()) {
                 ui.current_waveform = Some((path, bars));
@@ -3347,8 +3416,8 @@ fn main() -> Result<()> {
             }
         }
 
-        if let Some((started_empty, rx)) = bg_scan_rx.take() {
-            match rx.try_recv() {
+        if let Some(scan) = bg_scan_rx.take() {
+            match scan.rx.try_recv() {
                 Ok(Ok(scanned)) => {
                     ui.scanning = false;
                     if scanned.is_empty() {
@@ -3357,7 +3426,7 @@ fn main() -> Result<()> {
                         let new_count = scanned.len();
                         library = scanned;
                         ui.update_filter(&library);
-                        if started_empty {
+                        if scan.started_empty {
                             player.queue_mut().clear();
                             for p in library.paths() {
                                 player.queue_mut().add(p);
@@ -3383,7 +3452,7 @@ fn main() -> Result<()> {
                     ui.dirty = true;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    bg_scan_rx = Some((started_empty, rx));
+                    bg_scan_rx = Some(scan);
                 }
             }
         }

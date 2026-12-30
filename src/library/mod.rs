@@ -7,6 +7,8 @@ pub mod search;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -90,7 +92,19 @@ pub struct Library {
 
 impl Library {
     /// Scans the provided files and directories recursively, using the JSON cache for unchanged files.
+    #[cfg(test)]
     pub fn scan_paths(roots: &[PathBuf], cache_path: &Path, cover_dir: &Path) -> Result<Self> {
+        let never = AtomicBool::new(false);
+        Self::scan_paths_cancellable(roots, cache_path, cover_dir, &never)
+    }
+
+    /// Scans paths recursively while honoring a cancellation flag so aborted scans never persist cache writes.
+    pub fn scan_paths_cancellable(
+        roots: &[PathBuf],
+        cache_path: &Path,
+        cover_dir: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<Self> {
         for root in roots {
             if !root.exists() {
                 bail!("path does not exist: {}", root.display());
@@ -103,6 +117,9 @@ impl Library {
         let mut tracks = Vec::new();
 
         for root in roots {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(Self::default());
+            }
             if root.is_file() {
                 let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
                 if seen.insert(canonical.clone()) {
@@ -115,6 +132,9 @@ impl Library {
                 }
             } else if root.is_dir() {
                 for entry in WalkDir::new(root).follow_links(true).into_iter().flatten() {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Ok(Self::default());
+                    }
                     let path = entry.path();
                     if !path.is_file() || !is_audio_file(path) {
                         continue;
@@ -132,6 +152,10 @@ impl Library {
             }
         }
 
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(Self::default());
+        }
+
         sort_tracks(&mut tracks);
 
         let before_len = cache.entries.len();
@@ -140,7 +164,7 @@ impl Library {
             cache_dirty = true;
         }
 
-        if cache_dirty {
+        if cache_dirty && !cancel.load(Ordering::Relaxed) {
             let _ = cache.save(cache_path);
         }
 
@@ -188,18 +212,23 @@ impl Library {
         Self { tracks, by_path }
     }
 
-    /// Spawns a recursive library scan on a background thread.
+    /// Spawns a cancellable recursive library scan on a background thread.
     pub fn spawn_background_scan(
         roots: Vec<PathBuf>,
         cache_path: PathBuf,
         cover_dir: PathBuf,
-    ) -> std::sync::mpsc::Receiver<Result<Self>> {
+    ) -> (Arc<AtomicBool>, std::sync::mpsc::Receiver<Result<Self>>) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let result = Self::scan_paths(&roots, &cache_path, &cover_dir);
-            let _ = tx.send(result);
+            let result =
+                Self::scan_paths_cancellable(&roots, &cache_path, &cover_dir, &worker_cancel);
+            if !worker_cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(result);
+            }
         });
-        rx
+        (cancel, rx)
     }
 
     pub fn tracks(&self) -> &[Track] {
@@ -397,6 +426,25 @@ mod tests {
         assert_eq!(pruned_cache.entries.len(), 1);
         assert!(pruned_cache.entries.contains_key(&f1));
         assert!(!pruned_cache.entries.contains_key(&f2));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_scan_does_not_write_cache() -> Result<()> {
+        let dir = unique_tmp_dir("reverie_cancel_scan_test");
+        fs::create_dir_all(&dir)?;
+        let f1 = dir.join("song.wav");
+        fs::write(&f1, b"x")?;
+
+        let cache_path = dir.join("library_index.json");
+        let cover_dir = dir.join("covers");
+        let cancel = AtomicBool::new(true);
+
+        let lib = Library::scan_paths_cancellable(&[dir.clone()], &cache_path, &cover_dir, &cancel)?;
+        assert!(lib.is_empty());
+        assert!(!cache_path.exists());
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

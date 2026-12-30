@@ -70,6 +70,19 @@ pub fn cleanup_legacy_caches() {
     }
 }
 
+fn reset_dirs(dirs: &[PathBuf]) {
+    for dir in dirs {
+        if dir.exists() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Deletes all reverie cache, runtime, config, and data directories (never touches user music files).
+pub fn reset_all_data() {
+    reset_dirs(&[cache_dir(), runtime_cache_dir(), config_dir(), data_dir()]);
+}
+
 pub fn playlists_dir() -> PathBuf {
     data_dir().join("playlists")
 }
@@ -136,6 +149,37 @@ mod tests {
         // Calling with identical paths must be a no-op.
         cleanup_legacy_dir(&current, &current);
         assert!(current.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reset_dirs_deletes_all_cache_and_data_dirs() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = env::temp_dir().join(format!("reverie_reset_dirs_{nanos}"));
+        let d_cache = base.join("cache");
+        let d_rt = base.join("runtime");
+        let d_cfg = base.join("config");
+        let d_data = base.join("data");
+        let d_missing = base.join("does_not_exist");
+        for d in [&d_cache, &d_rt, &d_cfg, &d_data] {
+            let _ = std::fs::create_dir_all(d);
+            let _ = std::fs::write(d.join("item"), b"x");
+        }
+
+        reset_dirs(&[
+            d_cache.clone(),
+            d_rt.clone(),
+            d_cfg.clone(),
+            d_data.clone(),
+            d_missing,
+        ]);
+        for d in [&d_cache, &d_rt, &d_cfg, &d_data] {
+            assert!(!d.exists());
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

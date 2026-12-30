@@ -134,6 +134,12 @@ impl WaveformLoader {
     pub fn try_recv(&self) -> Option<(PathBuf, Vec<u8>)> {
         self.res_rx.try_recv().ok()
     }
+
+    /// Clears deduplication state and drains any stale in-flight waveform results.
+    pub fn reset(&mut self) {
+        self.last_requested = None;
+        while self.res_rx.try_recv().is_ok() {}
+    }
 }
 
 #[cfg(test)]
@@ -154,5 +160,13 @@ mod tests {
         assert_eq!(env.len(), 10);
         assert!(env[0] < env[9]);
         assert_eq!(env[9], 255);
+    }
+
+    #[test]
+    fn reset_clears_last_requested() {
+        let mut loader = WaveformLoader::new(std::env::temp_dir().join("reverie_wf_reset_test"));
+        loader.last_requested = Some(PathBuf::from("a.mp3"));
+        loader.reset();
+        assert!(loader.last_requested.is_none());
     }
 }
