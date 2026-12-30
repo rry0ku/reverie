@@ -41,6 +41,20 @@ fn effective_duration(player: &Player, library: &Library) -> f64 {
 }
 
 fn save_session(player: &Player, last_paths: &[PathBuf], visualizer_fps: u32) {
+    let path = config::session_path();
+    if last_paths.is_empty() && player.queue().is_empty() {
+        // Preserve existing library/track resume target when quitting from Home.
+        if let Some(mut existing) = SessionState::load(&path) {
+            existing.volume = player.volume();
+            existing.rate = player.rate();
+            existing.shuffle = player.queue().shuffle();
+            existing.repeat = player.queue().repeat();
+            existing.visualizer_fps = visualizer_fps.clamp(1, 60);
+            let _ = existing.save(&path);
+        }
+        return;
+    }
+
     let state = SessionState {
         last_paths: last_paths.to_vec(),
         last_track: player.queue().current_path().map(PathBuf::from),
@@ -51,7 +65,7 @@ fn save_session(player: &Player, last_paths: &[PathBuf], visualizer_fps: u32) {
         repeat: player.queue().repeat(),
         visualizer_fps: visualizer_fps.clamp(1, 60),
     };
-    let _ = state.save(&config::session_path());
+    let _ = state.save(&path);
 }
 
 fn next_visualizer_fps(current: u32) -> u32 {
@@ -170,7 +184,11 @@ fn seek_relative_and_emit(
 }
 
 fn prev_track_and_emit(player: &mut Player, mpris: &mut MprisHandle) {
-    let restarting = player.status() != PlaybackStatus::Stopped && player.position() > 3.0;
+    if player.status() != PlaybackStatus::Stopped {
+        player.refresh_timing();
+    }
+    let restarting = player.status() != PlaybackStatus::Stopped
+        && (player.position() > 3.0 || player.queue().current_index() == Some(0));
     if player.prev_track().is_ok() && restarting {
         mpris.emit_seeked(0.0);
     }
@@ -308,6 +326,7 @@ fn build_mpris_snapshot(player: &Player, library: &Library, ui: &UiState) -> Mpr
         rate: player.rate(),
         repeat: player.queue().repeat(),
         shuffle: player.queue().shuffle(),
+        can_go_next: player.queue().can_go_next_manual(),
         current_index: player.queue().current_index(),
         tracks,
         playlists,
@@ -319,16 +338,23 @@ fn load_playlist_into_player(
     player: &mut Player,
     library: &mut Library,
     ui: &mut UiState,
+    active_paths: &mut Vec<PathBuf>,
 ) {
     let Some(pl) = ui.playlists.get(index).cloned() else {
         return;
     };
-    let valid_paths: Vec<PathBuf> = pl.tracks.into_iter().filter(|p| p.is_file()).collect();
+    let valid_paths: Vec<PathBuf> = pl
+        .tracks
+        .into_iter()
+        .filter(|p| p.is_file())
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+        .collect();
     if valid_paths.is_empty() {
         ui.set_status(format!("playlist '{}' has no valid files", pl.name));
         return;
     }
 
+    *active_paths = valid_paths.clone();
     player.queue_mut().clear();
     for path in valid_paths {
         if library.get_by_path(&path).is_none() {
@@ -478,82 +504,9 @@ fn handle_action(
                 }
             }
             Action::OpenThemes => {
-            open_themes_menu(ui);
-        }
-        Action::ThemeApply => {
-            preview_selected_theme(ui);
-            ui.theme_before_menu = None;
-            save_current_theme(ui);
-            let name = ui.theme.name.clone();
-            ui.set_status(format!("theme: {name}"));
-            ui.mode = InputMode::Normal;
-            ui.dirty = true;
-        }
-        Action::ThemeCustomize => {
-            ui.theme_slot_state.select(Some(3)); // start on accent
-            ui.mode = InputMode::ThemeCustom;
-            ui.dirty = true;
-        }
-        Action::ThemeHueLeft => {
-            if let Some(slot) = ui.theme_slot_state.selected() {
-                ui.theme.shift_slot_hue(slot, -10.0);
-                save_current_theme(ui);
+                open_themes_menu(ui);
             }
-            ui.dirty = true;
-        }
-        Action::ThemeHueRight => {
-            if let Some(slot) = ui.theme_slot_state.selected() {
-                ui.theme.shift_slot_hue(slot, 10.0);
-                save_current_theme(ui);
-            }
-            ui.dirty = true;
-        }
-        Action::ThemeDarken => {
-            if let Some(slot) = ui.theme_slot_state.selected() {
-                ui.theme.shift_slot_lightness(slot, -0.04);
-                save_current_theme(ui);
-            }
-            ui.dirty = true;
-        }
-        Action::ThemeBrighten => {
-            if let Some(slot) = ui.theme_slot_state.selected() {
-                ui.theme.shift_slot_lightness(slot, 0.04);
-                save_current_theme(ui);
-            }
-            ui.dirty = true;
-        }
-        Action::ThemeEditHex => {
-            if let Some(slot) = ui.theme_slot_state.selected() {
-                let hex = format_hex(ui.theme.slot_rgb(slot));
-                ui.theme_hex_input = hex.trim_start_matches('#').to_string();
-                ui.mode = InputMode::ThemeHexEdit;
-            }
-            ui.dirty = true;
-        }
-        Action::ThemeHexChar(c) => {
-            if c.is_ascii_hexdigit() && ui.theme_hex_input.len() < 6 {
-                ui.theme_hex_input.push(c.to_ascii_uppercase());
-                ui.dirty = true;
-            }
-        }
-        Action::ThemeHexBackspace => {
-            ui.theme_hex_input.pop();
-            ui.dirty = true;
-        }
-        Action::ThemeHexConfirm => {
-            if let (Some(slot), Some(rgb)) = (
-                ui.theme_slot_state.selected(),
-                parse_hex(&ui.theme_hex_input),
-            ) {
-                ui.theme.set_slot_rgb(slot, rgb);
-                save_current_theme(ui);
-            } else {
-                ui.set_status("invalid hex color");
-            }
-            ui.mode = InputMode::ThemeCustom;
-            ui.dirty = true;
-        }
-        Action::OpenBrowser => {
+            Action::OpenBrowser => {
                 let start_dir = ui.browser_dir.clone();
                 ui.load_browser_dir(start_dir);
                 ui.mode = InputMode::Browse;
@@ -747,7 +700,7 @@ fn handle_action(
         }
         Action::ToggleVisualizer => {
             ui.show_visualizer = !ui.show_visualizer;
-            visualizer.set_enabled(ui.show_visualizer);
+            sync_visualizer(visualizer, ui);
             ui.dirty = true;
         }
         Action::CycleVisualizerFps => {
@@ -976,7 +929,7 @@ fn handle_action(
         }
         Action::PlaylistLoad => {
             if let Some(idx) = ui.playlist_state.selected() {
-                load_playlist_into_player(idx, player, library, ui);
+                load_playlist_into_player(idx, player, library, ui, active_paths);
                 ui.mode = InputMode::Normal;
             }
             ui.dirty = true;
@@ -1250,6 +1203,7 @@ fn handle_mpris_command(
     library: &mut Library,
     ui: &mut UiState,
     mpris: &mut MprisHandle,
+    active_paths: &mut Vec<PathBuf>,
 ) -> bool {
     match cmd {
         MprisCommand::Quit => return true,
@@ -1279,17 +1233,23 @@ fn handle_mpris_command(
             track_id,
             position_us,
         } => {
-            if let Some(target_idx) = index_from_track_id(&track_id) {
-                if player.queue().current_index() == Some(target_idx) {
-                    let target_secs = (position_us as f64 / 1_000_000.0).max(0.0);
-                    if player.seek_absolute(target_secs).is_ok() {
-                        mpris.emit_seeked(target_secs);
+            if position_us >= 0 {
+                if let Some(target_idx) = index_from_track_id(&track_id) {
+                    if player.queue().current_index() == Some(target_idx) {
+                        let target_secs = position_us as f64 / 1_000_000.0;
+                        let dur = effective_duration(player, library);
+                        if dur <= 0.0 || target_secs <= dur {
+                            if player.seek_absolute(target_secs).is_ok() {
+                                mpris.emit_seeked(target_secs);
+                            }
+                        }
                     }
                 }
             }
         }
         MprisCommand::OpenUri(path) => {
             if path.is_file() {
+                let path = std::fs::canonicalize(&path).unwrap_or(path);
                 let track = extract_metadata(&path, &config::cover_cache_dir());
                 library.add_track(track);
                 ui.update_filter(library);
@@ -1298,6 +1258,9 @@ fn handle_mpris_command(
                     let _ = player.play_index(idx);
                     ui.queue_state.select(Some(idx));
                 } else {
+                    if active_paths.is_empty() {
+                        active_paths.push(path.clone());
+                    }
                     let _ = player.add_to_queue(path);
                     let last = player.queue().len().saturating_sub(1);
                     let _ = player.play_index(last);
@@ -1323,19 +1286,28 @@ fn handle_mpris_command(
         }
         MprisCommand::TrackListAdd {
             path,
-            after_track: _,
+            after_track,
             set_as_current,
         } => {
             if path.is_file() {
+                let path = std::fs::canonicalize(&path).unwrap_or(path);
                 let track = extract_metadata(&path, &config::cover_cache_dir());
                 library.add_track(track);
                 ui.update_filter(library);
-                let _ = player.add_to_queue(path);
+                let insert_idx = if after_track == "/org/mpris/MediaPlayer2/TrackList/NoTrack" {
+                    0
+                } else if let Some(idx) = index_from_track_id(&after_track) {
+                    idx.saturating_add(1)
+                } else {
+                    player.queue().len()
+                };
+                let actual_idx = player
+                    .insert_in_queue(insert_idx, path)
+                    .unwrap_or_else(|_| player.queue().len().saturating_sub(1));
                 ui.clamp_selections(player.queue().len());
                 if set_as_current {
-                    let last = player.queue().len().saturating_sub(1);
-                    let _ = player.play_index(last);
-                    ui.queue_state.select(Some(last));
+                    let _ = player.play_index(actual_idx);
+                    ui.queue_state.select(Some(actual_idx));
                 }
             }
         }
@@ -1353,7 +1325,7 @@ fn handle_mpris_command(
         }
         MprisCommand::ActivatePlaylist(id) => {
             if let Some(idx) = index_from_playlist_id(&id) {
-                load_playlist_into_player(idx, player, library, ui);
+                load_playlist_into_player(idx, player, library, ui, active_paths);
             }
         }
     }
@@ -1429,7 +1401,14 @@ fn main() -> Result<()> {
         let mut state_changed = false;
 
         while let Some(cmd) = mpris.try_recv_command() {
-            if handle_mpris_command(cmd, &mut player, &mut library, &mut ui, &mut mpris) {
+            if handle_mpris_command(
+                cmd,
+                &mut player,
+                &mut library,
+                &mut ui,
+                &mut mpris,
+                &mut active_paths,
+            ) {
                 save_session(&player, &active_paths, ui.visualizer_fps);
                 return Ok(());
             }
@@ -1636,6 +1615,7 @@ fn main() -> Result<()> {
                                                 &mut player,
                                                 &mut library,
                                                 &mut ui,
+                                                &mut active_paths,
                                             );
                                             ui.mode = InputMode::Normal;
                                             sync_visualizer(&mut visualizer, &ui);
@@ -1808,35 +1788,43 @@ fn main() -> Result<()> {
             break;
         }
 
-        while let Ok(Some(ev)) = player.poll_event(0.0) {
-            match ev {
-                PlayerEvent::FileLoaded => {
-                    if let Some(seek_to) = pending_resume_seek.take() {
-                        if player.seek_absolute(seek_to).is_ok() {
-                            mpris.emit_seeked(seek_to);
+        loop {
+            match player.poll_event(0.0) {
+                Ok(Some(ev)) => match ev {
+                    PlayerEvent::FileLoaded => {
+                        if let Some(seek_to) = pending_resume_seek.take() {
+                            if player.seek_absolute(seek_to).is_ok() {
+                                mpris.emit_seeked(seek_to);
+                            }
                         }
+                        ui.clear_status();
+                        ui.dirty = true;
+                        state_changed = true;
                     }
-                    ui.clear_status();
+                    PlayerEvent::TrackAdvanced(_) => {
+                        save_session(&player, &active_paths, ui.visualizer_fps);
+                        ui.clear_status();
+                        ui.dirty = true;
+                        state_changed = true;
+                    }
+                    PlayerEvent::QueueEnded => {
+                        ui.set_status("queue ended");
+                        state_changed = true;
+                    }
+                    PlayerEvent::PlaybackError(msg) => {
+                        ui.set_status(format!("error: {msg}"));
+                        state_changed = true;
+                    }
+                    PlayerEvent::Shutdown => {
+                        save_session(&player, &active_paths, ui.visualizer_fps);
+                        return Ok(());
+                    }
+                },
+                Ok(None) => break,
+                Err(err) => {
+                    ui.set_status(format!("player error: {err}"));
                     ui.dirty = true;
-                    state_changed = true;
-                }
-                PlayerEvent::TrackAdvanced(_) => {
-                    save_session(&player, &active_paths, ui.visualizer_fps);
-                    ui.clear_status();
-                    ui.dirty = true;
-                    state_changed = true;
-                }
-                PlayerEvent::QueueEnded => {
-                    ui.set_status("queue ended");
-                    state_changed = true;
-                }
-                PlayerEvent::PlaybackError(msg) => {
-                    ui.set_status(format!("error: {msg}"));
-                    state_changed = true;
-                }
-                PlayerEvent::Shutdown => {
-                    save_session(&player, &active_paths, ui.visualizer_fps);
-                    return Ok(());
+                    break;
                 }
             }
         }

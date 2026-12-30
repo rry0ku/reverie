@@ -204,9 +204,12 @@ impl Player {
 
     /// Restarts the current track if past 3s, otherwise moves to the previous track.
     pub fn prev_track(&mut self) -> Result<Option<PathBuf>> {
-        if self.status != PlaybackStatus::Stopped && self.position > 3.0 {
-            self.seek_absolute(0.0)?;
-            return Ok(self.queue.current_path().map(Path::to_path_buf));
+        if self.status != PlaybackStatus::Stopped {
+            self.refresh_timing();
+            if self.position > 3.0 {
+                self.seek_absolute(0.0)?;
+                return Ok(self.queue.current_path().map(Path::to_path_buf));
+            }
         }
         let prev = self.queue.prev_track().map(Path::to_path_buf);
         if prev.is_some() {
@@ -224,6 +227,9 @@ impl Player {
     }
 
     pub fn seek_relative(&mut self, seconds: f64) -> Result<()> {
+        if !seconds.is_finite() || self.status == PlaybackStatus::Stopped {
+            return Ok(());
+        }
         let arg = seconds.to_string();
         self.mpv
             .command("seek", &[&arg, "relative"])
@@ -237,6 +243,9 @@ impl Player {
     }
 
     pub fn seek_absolute(&mut self, seconds: f64) -> Result<()> {
+        if !seconds.is_finite() || self.status == PlaybackStatus::Stopped {
+            return Ok(());
+        }
         let target = seconds.max(0.0);
         let arg = target.to_string();
         self.mpv
@@ -251,6 +260,9 @@ impl Player {
     }
 
     pub fn set_volume(&mut self, volume: f64) -> Result<f64> {
+        if !volume.is_finite() {
+            bail!("volume must be finite");
+        }
         let clamped = volume.clamp(MIN_VOLUME, MAX_VOLUME);
         self.mpv
             .set_property("volume", clamped)
@@ -268,6 +280,9 @@ impl Player {
     }
 
     pub fn set_rate(&mut self, rate: f64) -> Result<f64> {
+        if !rate.is_finite() {
+            bail!("playback rate must be finite");
+        }
         let clamped = rate.clamp(MIN_RATE, MAX_RATE);
         self.mpv
             .set_property("speed", clamped)
@@ -294,6 +309,14 @@ impl Player {
             self.sync_gapless_next()?;
         }
         Ok(())
+    }
+
+    pub fn insert_in_queue(&mut self, index: usize, path: PathBuf) -> Result<usize> {
+        let actual = self.queue.insert(index, path);
+        if self.status != PlaybackStatus::Stopped {
+            self.sync_gapless_next()?;
+        }
+        Ok(actual)
     }
 
     pub fn remove_from_queue(&mut self, index: usize) -> Result<Option<PathBuf>> {
@@ -354,7 +377,7 @@ impl Player {
             match self.mpv.wait_event(wait) {
                 Some(Ok(Event::FileLoaded)) => {
                     self.refresh_timing();
-                    if self.status == PlaybackStatus::Playing {
+                    if self.status != PlaybackStatus::Stopped {
                         let _ = self.sync_gapless_next();
                     }
                     return Ok(Some(PlayerEvent::FileLoaded));
@@ -368,15 +391,18 @@ impl Player {
                         )));
                     }
                     mpv_end_file_reason::Eof => {
-                        if self.has_prefetched_next {
+                        let was_prefetched = std::mem::replace(&mut self.has_prefetched_next, false);
+                        if was_prefetched {
                             if let Some(next) = self.queue.next_track(true).map(Path::to_path_buf) {
                                 self.position = 0.0;
                                 self.duration = 0.0;
                                 return Ok(Some(PlayerEvent::TrackAdvanced(next)));
                             }
+                        } else if let Some(next) = self.queue.next_track(true).map(Path::to_path_buf) {
+                            self.load_and_play_current()?;
+                            return Ok(Some(PlayerEvent::TrackAdvanced(next)));
                         }
                         self.status = PlaybackStatus::Stopped;
-                        self.has_prefetched_next = false;
                         return Ok(Some(PlayerEvent::QueueEnded));
                     }
                     mpv_end_file_reason::Stop
@@ -440,6 +466,20 @@ mod tests {
         assert_eq!(player.rate(), 0.25);
         assert_eq!(player.set_rate(1.5)?, 1.5);
         assert_eq!(player.rate(), 1.5);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_non_finite_volume_and_rate_and_ignores_stopped_seek() -> Result<()> {
+        let mut player = Player::new()?;
+        assert!(player.set_volume(f64::NAN).is_err());
+        assert!(player.set_volume(f64::INFINITY).is_err());
+        assert!(player.set_rate(f64::NAN).is_err());
+        assert!(player.set_rate(f64::NEG_INFINITY).is_err());
+
+        player.seek_absolute(30.0)?;
+        player.seek_relative(10.0)?;
+        assert_eq!(player.position(), 0.0);
         Ok(())
     }
 }

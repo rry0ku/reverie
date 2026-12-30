@@ -178,6 +178,54 @@ impl Queue {
         }
     }
 
+    /// Inserts a track at `index` (clamped to `len()`), adjusting current and shuffle state.
+    pub fn insert(&mut self, index: usize, path: PathBuf) -> usize {
+        let idx = index.min(self.items.len());
+        self.items.insert(idx, path);
+
+        self.current = match self.current {
+            None => Some(idx),
+            Some(curr) if curr >= idx => Some(curr + 1),
+            Some(curr) => Some(curr),
+        };
+
+        if self.shuffle {
+            for slot in &mut self.shuffle_order {
+                if *slot >= idx {
+                    *slot += 1;
+                }
+            }
+            let insert_at = match self.shuffle_pos {
+                Some(pos) => (pos + 1).min(self.shuffle_order.len()),
+                None => 0,
+            };
+            self.shuffle_order.insert(insert_at, idx);
+            if self.shuffle_pos.is_none() {
+                self.shuffle_pos = Some(0);
+            }
+        }
+        idx
+    }
+
+    /// Returns `true` if a manual `next_track(false)` call can advance.
+    pub fn can_go_next_manual(&self) -> bool {
+        if self.items.is_empty() {
+            return false;
+        }
+        if self.repeat == RepeatMode::All {
+            return true;
+        }
+        if self.shuffle {
+            return self
+                .shuffle_pos
+                .map(|p| p + 1 < self.shuffle_order.len())
+                .unwrap_or(!self.shuffle_order.is_empty());
+        }
+        self.current
+            .map(|c| c + 1 < self.items.len())
+            .unwrap_or(true)
+    }
+
     /// Removes the item at `index`, adjusting current pointer and shuffle state.
     pub fn remove(&mut self, index: usize) -> Option<PathBuf> {
         if index >= self.items.len() {
@@ -210,10 +258,17 @@ impl Queue {
                     *slot -= 1;
                 }
             }
-            if let (Some(curr), Some(rem_pos)) = (self.current, removed_shuffle_pos) {
+            if let Some(rem_pos) = removed_shuffle_pos {
                 if self.shuffle_pos == Some(rem_pos) {
-                    // Sync shuffle_pos to the newly current track.
-                    self.shuffle_pos = self.shuffle_order.iter().position(|&idx| idx == curr);
+                    // Advance to the next shuffled slot (clamped to the end).
+                    if self.shuffle_order.is_empty() {
+                        self.shuffle_pos = None;
+                        self.current = None;
+                    } else {
+                        let new_spos = rem_pos.min(self.shuffle_order.len() - 1);
+                        self.shuffle_pos = Some(new_spos);
+                        self.current = self.shuffle_order.get(new_spos).copied();
+                    }
                 } else if let Some(spos) = self.shuffle_pos {
                     if rem_pos < spos {
                         self.shuffle_pos = Some(spos - 1);
@@ -310,8 +365,11 @@ impl Queue {
             let next_pos = match self.shuffle_pos {
                 Some(pos) if pos + 1 < self.shuffle_order.len() => Some(pos + 1),
                 Some(_) if self.repeat == RepeatMode::All => {
-                    self.rebuild_shuffle_order(false);
-                    Some(0)
+                    // Pin the track already advertised by peek_next() at position 0.
+                    let next_item = self.shuffle_order.first().copied();
+                    self.current = next_item;
+                    self.rebuild_shuffle_order(true);
+                    return self.current_path();
                 }
                 None if !self.shuffle_order.is_empty() => Some(0),
                 _ => None,
@@ -544,6 +602,43 @@ mod tests {
         assert!(q.reorder(0, 2));
         assert_eq!(q.current_path(), Some(Path::new("a.mp3")));
         assert!(q.remove(1).is_some());
+        assert_eq!(q.shuffle_order.len(), q.len());
+    }
+
+    #[test]
+    fn shuffle_repeat_all_peek_matches_next_track() {
+        let mut q = sample_queue(2025);
+        q.set_repeat(RepeatMode::All);
+        q.set_shuffle(true);
+        for _ in 0..10 {
+            let peeked = q.peek_next().map(Path::to_path_buf);
+            let actual = q.next_track(true).map(Path::to_path_buf);
+            assert_eq!(peeked, actual);
+        }
+    }
+
+    #[test]
+    fn insert_adjusts_current_and_shuffle_order() {
+        let mut q = sample_queue(11);
+        q.select(1); // b.mp3
+        q.set_shuffle(true);
+        let inserted = q.insert(0, PathBuf::from("new.mp3"));
+        assert_eq!(inserted, 0);
+        assert_eq!(q.current_index(), Some(2)); // b.mp3 shifted from 1 -> 2
+        assert_eq!(q.current_path(), Some(Path::new("b.mp3")));
+        assert_eq!(q.shuffle_order.len(), q.len());
+        assert_eq!(q.shuffle_order[q.shuffle_pos.unwrap_or(0)], 2);
+    }
+
+    #[test]
+    fn remove_current_in_shuffle_advances_to_next_shuffled_slot() {
+        let mut q = sample_queue(31);
+        q.select(0);
+        q.set_shuffle(true);
+        let expected_next = q.peek_next().map(Path::to_path_buf);
+        let removed_idx = q.current_index().unwrap_or(0);
+        assert!(q.remove(removed_idx).is_some());
+        assert_eq!(q.current_path().map(Path::to_path_buf), expected_next);
         assert_eq!(q.shuffle_order.len(), q.len());
     }
 }

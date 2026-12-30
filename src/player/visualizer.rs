@@ -176,6 +176,25 @@ fn spawn_capture_process() -> Option<Child> {
         .ok()
 }
 
+/// Decodes little-endian `f32` samples across arbitrary read boundaries using `carry`.
+fn decode_f32le_stream(carry: &mut [u8; 4], carry_len: &mut usize, incoming: &[u8]) -> Vec<f32> {
+    let mut out = Vec::with_capacity((*carry_len + incoming.len()) / 4);
+    let mut buf = Vec::with_capacity(*carry_len + incoming.len());
+    buf.extend_from_slice(&carry[..*carry_len]);
+    buf.extend_from_slice(incoming);
+
+    let full = (buf.len() / 4) * 4;
+    for chunk in buf[..full].chunks_exact(4) {
+        let sample = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        out.push(if sample.is_finite() { sample } else { 0.0 });
+    }
+
+    let rem = buf.len() - full;
+    carry[..rem].copy_from_slice(&buf[full..]);
+    *carry_len = rem;
+    out
+}
+
 /// Toggleable real-time audio spectrum visualizer backed by PipeWire/PulseAudio monitor capture.
 pub struct Visualizer {
     enabled: bool,
@@ -258,20 +277,24 @@ impl Visualizer {
             let mut ring_pos = 0usize;
             let mut ordered = [0.0f32; FFT_SIZE];
             let mut byte_buf = [0u8; 256 * 4]; // 256 mono f32 samples per read (~5.8ms @ 44.1kHz)
+            let mut carry = [0u8; 4];
+            let mut carry_len = 0usize;
             let mut auto_gain = 1.0f32;
             let mut band_peaks = [0.4f32; NUM_BANDS];
 
             while !stop_flag.load(Ordering::Relaxed) {
-                let Ok(n) = stdout.read(&mut byte_buf) else {
-                    break;
+                let n = match stdout.read(&mut byte_buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                 };
-                if n == 0 {
-                    break;
+                let samples = decode_f32le_stream(&mut carry, &mut carry_len, &byte_buf[..n]);
+                if samples.is_empty() {
+                    continue;
                 }
-                let usable = n - (n % 4);
-                for chunk in byte_buf[..usable].chunks_exact(4) {
-                    let sample = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                    ring[ring_pos] = if sample.is_finite() { sample } else { 0.0 };
+                for sample in samples {
+                    ring[ring_pos] = sample;
                     ring_pos = (ring_pos + 1) % FFT_SIZE;
                 }
 
@@ -317,14 +340,10 @@ impl Visualizer {
             flag.store(true, Ordering::SeqCst);
         }
         if let Some(child_slot) = self.child.take() {
-            if let Ok(guard) = child_slot.lock() {
-                // Only signal kill here; the worker thread always reaps via wait().
-                if let Some(c) = guard.as_ref() {
-                    let _ = std::process::Command::new("kill")
-                        .arg(c.id().to_string())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn();
+            if let Ok(mut guard) = child_slot.lock() {
+                // Send SIGKILL directly without spawning a subprocess; worker thread reaps via wait().
+                if let Some(c) = guard.as_mut() {
+                    let _ = c.kill();
                 }
             }
         }
@@ -408,5 +427,26 @@ mod tests {
         assert!(!viz.has_motion());
         viz.set_enabled(false);
         assert!(!viz.has_motion());
+    }
+
+    #[test]
+    fn decode_f32le_stream_preserves_unaligned_carry_bytes() {
+        let a = 0.25f32.to_le_bytes();
+        let b = (-0.5f32).to_le_bytes();
+        let combined = [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]];
+        let mut carry = [0u8; 4];
+        let mut carry_len = 0usize;
+
+        let s1 = decode_f32le_stream(&mut carry, &mut carry_len, &combined[..3]);
+        assert!(s1.is_empty());
+        assert_eq!(carry_len, 3);
+
+        let s2 = decode_f32le_stream(&mut carry, &mut carry_len, &combined[3..6]);
+        assert_eq!(s2, vec![0.25]);
+        assert_eq!(carry_len, 2);
+
+        let s3 = decode_f32le_stream(&mut carry, &mut carry_len, &combined[6..]);
+        assert_eq!(s3, vec![-0.5]);
+        assert_eq!(carry_len, 0);
     }
 }

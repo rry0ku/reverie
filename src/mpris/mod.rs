@@ -73,6 +73,7 @@ pub struct MprisSnapshot {
     pub rate: f64,
     pub repeat: RepeatMode,
     pub shuffle: bool,
+    pub can_go_next: bool,
     pub current_index: Option<usize>,
     pub tracks: Vec<MprisTrackInfo>,
     pub playlists: Vec<MprisPlaylistInfo>,
@@ -98,15 +99,7 @@ impl MprisSnapshot {
     }
 
     fn can_go_next(&self) -> bool {
-        if self.tracks.is_empty() {
-            return false;
-        }
-        if self.repeat == RepeatMode::All || self.shuffle {
-            return true;
-        }
-        self.current_index
-            .map(|idx| idx + 1 < self.tracks.len())
-            .unwrap_or(false)
+        self.can_go_next
     }
 
     fn can_go_previous(&self) -> bool {
@@ -805,6 +798,7 @@ mod tests {
             rate: 1.0,
             repeat: RepeatMode::Off,
             shuffle: false,
+            can_go_next: false,
             current_index: Some(0),
             tracks: vec![sample_track("Dawn")],
             playlists: Vec::new(),
@@ -851,7 +845,11 @@ mod tests {
         next.shuffle = true;
         next.volume = 0.5;
         let changed = diff_properties(&prev, &next);
-        assert_eq!(changed.len(), 4); // status, shuffle, volume, can_go_next (shuffle enables next)
+        assert_eq!(changed.len(), 3); // status, shuffle, volume
+
+        next.can_go_next = true;
+        let changed2 = diff_properties(&prev, &next);
+        assert_eq!(changed2.len(), 4); // + can_go_next
     }
 
     #[test]
