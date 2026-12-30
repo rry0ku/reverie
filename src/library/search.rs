@@ -122,6 +122,9 @@ mod tests {
             mtime_secs: 0,
             file_size: 0,
             cover_art_path: None,
+            bitrate_kbps: None,
+            sample_rate_hz: None,
+            channels: None,
         }
     }
 

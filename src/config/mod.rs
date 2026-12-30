@@ -2,6 +2,7 @@
 
 pub mod playlists;
 pub mod session;
+pub mod settings;
 
 use std::env;
 use std::path::PathBuf;
@@ -28,6 +29,10 @@ pub fn theme_path() -> PathBuf {
     config_dir().join("theme.json")
 }
 
+pub fn config_path() -> PathBuf {
+    config_dir().join("config.json")
+}
+
 pub fn data_dir() -> PathBuf {
     xdg_dir("XDG_DATA_HOME", ".local/share", "/tmp/reverie-data")
 }
@@ -46,6 +51,14 @@ pub fn playlists_dir() -> PathBuf {
 
 pub fn session_path() -> PathBuf {
     data_dir().join("session.json")
+}
+
+pub fn favorites_path() -> PathBuf {
+    data_dir().join("favorites.json")
+}
+
+pub fn history_path() -> PathBuf {
+    data_dir().join("history.json")
 }
 
 /// Returns the user's Music directory if it exists.

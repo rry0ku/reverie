@@ -89,6 +89,11 @@ impl MouseState {
                         | InputMode::Themes
                         | InputMode::ThemeCustom
                         | InputMode::ThemeHexEdit
+                        | InputMode::TrackInfo
+                        | InputMode::Lyrics
+                        | InputMode::Equalizer
+                        | InputMode::AudioDevices
+                        | InputMode::TagEdit
                 ) {
                     self.drag = DragState::None;
                     return MouseAction::DismissOverlay;
@@ -204,6 +209,11 @@ impl MouseState {
                         | InputMode::Themes
                         | InputMode::ThemeCustom
                         | InputMode::ThemeHexEdit
+                        | InputMode::TrackInfo
+                        | InputMode::Lyrics
+                        | InputMode::Equalizer
+                        | InputMode::AudioDevices
+                        | InputMode::TagEdit
                 ) {
                     None
                 } else {
@@ -315,6 +325,8 @@ mod tests {
             overlay_rect: Rect::default(),
             overlay_list_inner: Rect::default(),
             overlay_search_bar: Rect::default(),
+            art_rect: Rect::default(),
+            eq_slider_rects: [Rect::default(); 5],
             library_list_inner: Rect::new(1, 1, 40, 10),
             queue_list_inner: Rect::new(43, 1, 30, 10),
             progress_bar: Rect::new(7, 13, 61, 1),

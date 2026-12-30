@@ -101,6 +101,76 @@ pub fn delete_playlist(dir: &Path, name: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// Exports a playlist as an extended `.m3u8` file inside `dir`.
+pub fn export_m3u8(dir: &Path, pl: &PlaylistFile) -> Result<PathBuf> {
+    let safe = sanitize_name(&pl.name);
+    if safe.is_empty() {
+        bail!("playlist name cannot be empty");
+    }
+    fs::create_dir_all(dir)
+        .with_context(|| format!("failed to create playlists dir '{}'", dir.display()))?;
+    let path = dir.join(format!("{safe}.m3u8"));
+    let mut out = String::from("#EXTM3U\n");
+    for track in &pl.tracks {
+        out.push_str(&track.to_string_lossy());
+        out.push('\n');
+    }
+    fs::write(&path, out).with_context(|| format!("failed to write '{}'", path.display()))?;
+    Ok(path)
+}
+
+/// Imports an `.m3u` or `.m3u8` file into `playlists_dir` as a JSON playlist.
+pub fn import_m3u(m3u_path: &Path, playlists_dir: &Path) -> Result<PlaylistFile> {
+    let raw = fs::read_to_string(m3u_path)
+        .with_context(|| format!("failed to read '{}'", m3u_path.display()))?;
+    let base_dir = m3u_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut tracks = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let candidate = PathBuf::from(trimmed);
+        let resolved = if candidate.is_absolute() {
+            candidate
+        } else {
+            base_dir.join(candidate)
+        };
+        if resolved.is_file() {
+            tracks.push(fs::canonicalize(&resolved).unwrap_or(resolved));
+        }
+    }
+    let name = m3u_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Imported".to_string());
+    save_playlist(playlists_dir, &name, &tracks)
+}
+
+/// Scans `search_dir` for top-level `.m3u`/`.m3u8` files and imports them into `playlists_dir`.
+pub fn import_m3u_from_dir(search_dir: &Path, playlists_dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(search_dir) else {
+        return 0;
+    };
+    let mut count = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_m3u = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("m3u") || e.eq_ignore_ascii_case("m3u8"))
+            .unwrap_or(false);
+        if is_m3u && import_m3u(&path, playlists_dir).is_ok() {
+            count += 1;
+        }
+    }
+    count
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,6 +205,30 @@ mod tests {
         assert!(delete_playlist(&dir, "Chill")?);
         assert!(!delete_playlist(&dir, "Chill")?);
         assert!(list_playlists(&dir).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn export_and_import_m3u8_roundtrip() -> Result<()> {
+        let dir = unique_tmp_dir("reverie_m3u_test");
+        fs::create_dir_all(&dir)?;
+        let f1 = dir.join("one.mp3");
+        let f2 = dir.join("two.flac");
+        fs::write(&f1, b"")?;
+        fs::write(&f2, b"")?;
+
+        let pl = PlaylistFile {
+            name: "Road Trip".to_string(),
+            tracks: vec![f1.clone(), f2.clone()],
+        };
+        let exported = export_m3u8(&dir, &pl)?;
+        assert!(exported.is_file());
+
+        let imported = import_m3u(&exported, &dir)?;
+        assert_eq!(imported.name, "Road Trip");
+        assert_eq!(imported.tracks.len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

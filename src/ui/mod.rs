@@ -1,8 +1,10 @@
 //! Minimal, nostalgic ratatui interface with an italic Home screen and rounded panels.
 
+pub mod art;
 pub mod terminal;
 pub mod theme;
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -16,10 +18,85 @@ use ratatui::widgets::{
 };
 
 use crate::config::playlists::PlaylistFile;
+use crate::config::settings::HistoryStore;
 use crate::input::InputMode;
 use crate::library::search::fuzzy_score;
-use crate::library::{Library, fuzzy_search_tracks};
-use crate::player::{PlaybackStatus, Player, RepeatMode};
+use crate::library::{Library, Lyrics, fuzzy_search_tracks};
+use crate::player::{AbLoopState, AudioDevice, EQ_FREQS, EQ_PRESETS, PlaybackStatus, Player, RepeatMode};
+
+/// Library browse view mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LibraryView {
+    #[default]
+    All,
+    Artists,
+    Albums,
+    Genres,
+    Favorites,
+    History,
+}
+
+impl LibraryView {
+    pub fn from_index(idx: u8) -> Self {
+        match idx {
+            1 => Self::Artists,
+            2 => Self::Albums,
+            3 => Self::Genres,
+            4 => Self::Favorites,
+            5 => Self::History,
+            _ => Self::All,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "library",
+            Self::Artists => "artists",
+            Self::Albums => "albums",
+            Self::Genres => "genres",
+            Self::Favorites => "favorites",
+            Self::History => "history",
+        }
+    }
+}
+
+/// Library sort order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortMode {
+    #[default]
+    Artist,
+    Title,
+    Album,
+    Duration,
+    DateAdded,
+    Filename,
+}
+
+impl SortMode {
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Artist => Self::Title,
+            Self::Title => Self::Album,
+            Self::Album => Self::Duration,
+            Self::Duration => Self::DateAdded,
+            Self::DateAdded => Self::Filename,
+            Self::Filename => Self::Artist,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Artist => "artist",
+            Self::Title => "title",
+            Self::Album => "album",
+            Self::Duration => "time",
+            Self::DateAdded => "recent",
+            Self::Filename => "file",
+        }
+    }
+}
+
+pub const TAG_FIELD_LABELS: [&str; 5] = ["title", "artist", "album", "genre", "track #"];
 
 pub use terminal::TerminalGuard;
 pub use theme::{THEME_SLOTS, Theme, format_hex, parse_hex};
@@ -139,6 +216,8 @@ pub struct LayoutRects {
     pub overlay_rect: Rect,
     pub overlay_list_inner: Rect,
     pub overlay_search_bar: Rect,
+    pub art_rect: Rect,
+    pub eq_slider_rects: [Rect; 5],
     pub library_list_inner: Rect,
     pub queue_list_inner: Rect,
     pub progress_bar: Rect,
@@ -195,6 +274,32 @@ pub struct UiState {
     pub theme_state: ListState,
     pub theme_slot_state: ListState,
     pub theme_hex_input: String,
+    pub library_view: LibraryView,
+    pub category_filter: Option<String>,
+    pub categories: Vec<(String, usize)>,
+    pub category_state: ListState,
+    pub sort_mode: SortMode,
+    pub favorites: HashSet<PathBuf>,
+    pub history: HistoryStore,
+    pub ab_loop: AbLoopState,
+    pub sleep_timer_label: Option<String>,
+    pub muted: bool,
+    pub lyrics: Option<Lyrics>,
+    pub lyrics_scroll: usize,
+    pub eq_bands: [i8; 5],
+    pub eq_preset_idx: usize,
+    pub eq_selected_band: usize,
+    pub audio_devices: Vec<AudioDevice>,
+    pub audio_device_state: ListState,
+    pub current_audio_device: String,
+    pub tag_edit_path: Option<PathBuf>,
+    pub tag_edit_fields: [String; 5],
+    pub tag_edit_focus: usize,
+    pub info_track_idx: Option<usize>,
+    pub art_cache: Option<(PathBuf, u16, u16, Vec<Line<'static>>)>,
+    pub image_protocol: art::ImageProtocol,
+    pub native_art_cache: Option<(PathBuf, Vec<u8>)>,
+    pub native_art_placed: Option<(PathBuf, Rect)>,
     pub dragging_queue_index: Option<usize>,
     pub dirty: bool,
 }
@@ -249,9 +354,43 @@ impl UiState {
             theme_state: ListState::default(),
             theme_slot_state: ListState::default(),
             theme_hex_input: String::new(),
+            library_view: LibraryView::All,
+            category_filter: None,
+            categories: Vec::new(),
+            category_state: ListState::default(),
+            sort_mode: SortMode::Artist,
+            favorites: HashSet::new(),
+            history: HistoryStore::default(),
+            ab_loop: AbLoopState::Off,
+            sleep_timer_label: None,
+            muted: false,
+            lyrics: None,
+            lyrics_scroll: 0,
+            eq_bands: [0; 5],
+            eq_preset_idx: 0,
+            eq_selected_band: 0,
+            audio_devices: Vec::new(),
+            audio_device_state: ListState::default(),
+            current_audio_device: "auto".to_string(),
+            tag_edit_path: None,
+            tag_edit_fields: Default::default(),
+            tag_edit_focus: 0,
+            info_track_idx: None,
+            art_cache: None,
+            image_protocol: art::detect_protocol(),
+            native_art_cache: None,
+            native_art_placed: None,
             dragging_queue_index: None,
             dirty: true,
         }
+    }
+
+    pub fn is_browsing_categories(&self) -> bool {
+        matches!(
+            self.library_view,
+            LibraryView::Artists | LibraryView::Albums | LibraryView::Genres
+        ) && self.category_filter.is_none()
+            && self.search_query.is_empty()
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>) {
@@ -299,7 +438,103 @@ impl UiState {
     }
 
     pub fn update_filter(&mut self, library: &Library) {
-        self.filtered_library = fuzzy_search_tracks(&self.search_query, library.tracks());
+        let tracks = library.tracks();
+
+        // Build category buckets when in Artists / Albums / Genres view.
+        if matches!(
+            self.library_view,
+            LibraryView::Artists | LibraryView::Albums | LibraryView::Genres
+        ) {
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            for t in tracks {
+                let key = match self.library_view {
+                    LibraryView::Artists => t.artist.as_deref().unwrap_or("Unknown Artist"),
+                    LibraryView::Albums => t.album.as_deref().unwrap_or("Unknown Album"),
+                    LibraryView::Genres => t.genre.as_deref().unwrap_or("Unknown Genre"),
+                    _ => "",
+                };
+                *counts.entry(key.to_string()).or_insert(0) += 1;
+            }
+            let mut cats: Vec<(String, usize)> = counts.into_iter().collect();
+            cats.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+            self.categories = cats;
+            clamp_list_state(&mut self.category_state, self.categories.len());
+        } else {
+            self.categories.clear();
+        }
+
+        let mut indices = fuzzy_search_tracks(&self.search_query, tracks);
+
+        match self.library_view {
+            LibraryView::Favorites => {
+                indices.retain(|&idx| {
+                    tracks
+                        .get(idx)
+                        .map(|t| self.favorites.contains(&t.path))
+                        .unwrap_or(false)
+                });
+            }
+            LibraryView::History => {
+                indices.retain(|&idx| {
+                    tracks
+                        .get(idx)
+                        .map(|t| self.history.play_count(&t.path) > 0)
+                        .unwrap_or(false)
+                });
+                indices.sort_by(|&a, &b| {
+                    let ta = self.history.last_played_secs(&tracks[a].path);
+                    let tb = self.history.last_played_secs(&tracks[b].path);
+                    tb.cmp(&ta)
+                });
+            }
+            LibraryView::Artists | LibraryView::Albums | LibraryView::Genres => {
+                if let Some(filter) = &self.category_filter {
+                    indices.retain(|&idx| {
+                        let Some(t) = tracks.get(idx) else {
+                            return false;
+                        };
+                        let val = match self.library_view {
+                            LibraryView::Artists => t.artist.as_deref().unwrap_or("Unknown Artist"),
+                            LibraryView::Albums => t.album.as_deref().unwrap_or("Unknown Album"),
+                            LibraryView::Genres => t.genre.as_deref().unwrap_or("Unknown Genre"),
+                            _ => "",
+                        };
+                        val == filter
+                    });
+                }
+            }
+            LibraryView::All => {}
+        }
+
+        if self.search_query.is_empty() && self.library_view != LibraryView::History {
+            match self.sort_mode {
+                SortMode::Artist => {} // already sorted by library scanner
+                SortMode::Title => indices.sort_by(|&a, &b| {
+                    tracks[a]
+                        .title
+                        .to_lowercase()
+                        .cmp(&tracks[b].title.to_lowercase())
+                }),
+                SortMode::Album => indices.sort_by(|&a, &b| {
+                    let aa = tracks[a].album.as_deref().unwrap_or("").to_lowercase();
+                    let ab = tracks[b].album.as_deref().unwrap_or("").to_lowercase();
+                    aa.cmp(&ab).then_with(|| tracks[a].track_number.cmp(&tracks[b].track_number))
+                }),
+                SortMode::Duration => indices.sort_by(|&a, &b| {
+                    tracks[b].duration_ms.cmp(&tracks[a].duration_ms)
+                }),
+                SortMode::DateAdded => indices.sort_by(|&a, &b| {
+                    tracks[b].mtime_secs.cmp(&tracks[a].mtime_secs)
+                }),
+                SortMode::Filename => indices.sort_by(|&a, &b| {
+                    let fa = tracks[a].path.file_name().unwrap_or_default();
+                    let fb = tracks[b].path.file_name().unwrap_or_default();
+                    fa.cmp(fb)
+                }),
+            }
+        }
+
+        self.filtered_library = indices;
         clamp_list_state(&mut self.library_state, self.filtered_library.len());
     }
 
@@ -601,6 +836,8 @@ pub fn render(frame: &mut Frame, state: &mut UiState, player: &Player, library: 
     state.layout.overlay_rect = Rect::default();
     state.layout.overlay_list_inner = Rect::default();
     state.layout.overlay_search_bar = Rect::default();
+    state.layout.art_rect = Rect::default();
+    state.layout.eq_slider_rects = [Rect::default(); 5];
 
     match state.screen {
         Screen::Home => render_home_screen(frame, area, state),
@@ -616,6 +853,11 @@ pub fn render(frame: &mut Frame, state: &mut UiState, player: &Player, library: 
         InputMode::Themes | InputMode::ThemeCustom | InputMode::ThemeHexEdit => {
             render_themes_overlay(frame, area, state)
         }
+        InputMode::TrackInfo => render_track_info_overlay(frame, area, state, library),
+        InputMode::Lyrics => render_lyrics_overlay(frame, area, state, player),
+        InputMode::Equalizer => render_equalizer_overlay(frame, area, state),
+        InputMode::AudioDevices => render_audio_devices_overlay(frame, area, state),
+        InputMode::TagEdit => render_tag_editor_overlay(frame, area, state),
         _ => {}
     }
 }
@@ -1104,7 +1346,26 @@ fn render_library_pane(
         area
     };
 
-    let title = format!(" library · {} ", state.filtered_library.len());
+    let browsing_cats = state.is_browsing_categories();
+    let title = if browsing_cats {
+        format!(" {} · {} ", state.library_view.label(), state.categories.len())
+    } else if let Some(cat) = &state.category_filter {
+        format!(
+            " {} · {} · {} ",
+            state.library_view.label(),
+            truncate_display_width(cat, 24),
+            state.filtered_library.len()
+        )
+    } else if state.sort_mode != SortMode::Artist && state.library_view != LibraryView::History {
+        format!(
+            " {} · {} · by {} ",
+            state.library_view.label(),
+            state.filtered_library.len(),
+            state.sort_mode.label()
+        )
+    } else {
+        format!(" {} · {} ", state.library_view.label(), state.filtered_library.len())
+    };
     let focused = state.focus == FocusPane::Library || !state.show_queue;
     let outer_block = Block::default()
         .title(Span::styled(
@@ -1123,6 +1384,52 @@ fn render_library_pane(
         .padding(Padding::horizontal(1));
     let inner = outer_block.inner(list_area);
     frame.render_widget(outer_block, list_area);
+
+    if browsing_cats {
+        state.layout.library_list_inner = inner;
+        let sel = state.category_state.selected();
+        let w = inner.width as usize;
+        let cat_items: Vec<ListItem> = if state.categories.is_empty() {
+            vec![ListItem::new(Line::from(Span::styled(
+                "  no categories",
+                Style::default()
+                    .fg(state.theme.c_ink_muted())
+                    .add_modifier(Modifier::ITALIC),
+            )))]
+        } else {
+            state
+                .categories
+                .iter()
+                .enumerate()
+                .map(|(i, (name, count))| {
+                    let bar = if sel == Some(i) { "▎ " } else { "  " };
+                    let count_str = format!("{count} track{}", if *count == 1 { "" } else { "s" });
+                    let name_w = w.saturating_sub(4 + display_width(&count_str));
+                    ListItem::new(Line::from(vec![
+                        Span::styled(bar, Style::default().fg(state.theme.c_accent())),
+                        Span::styled(
+                            pad_to_display_width(name, name_w),
+                            Style::default().fg(state.theme.c_ink_primary()),
+                        ),
+                        Span::styled("  ", Style::default()),
+                        Span::styled(
+                            count_str,
+                            Style::default()
+                                .fg(state.theme.c_ink_muted())
+                                .add_modifier(Modifier::ITALIC),
+                        ),
+                    ]))
+                })
+                .collect()
+        };
+        let list = List::new(cat_items).highlight_style(
+            Style::default()
+                .bg(state.theme.c_selected_bg())
+                .add_modifier(Modifier::BOLD),
+        );
+        frame.render_stateful_widget(list, inner, &mut state.category_state);
+        return;
+    }
 
     let show_cols = inner.height >= 4 && inner.width >= 36;
     let show_artist = inner.width >= 54;
@@ -1247,8 +1554,13 @@ fn render_library_pane(
                 ];
 
                 if split_artist {
+                    let display_title = if state.favorites.contains(&track.path) {
+                        format!("♥ {}", track.title)
+                    } else {
+                        track.title.clone()
+                    };
                     spans.push(Span::styled(
-                        pad_to_display_width(&track.title, title_w),
+                        pad_to_display_width(&display_title, title_w),
                         title_style,
                     ));
                     spans.push(Span::raw("  "));
@@ -1266,8 +1578,13 @@ fn render_library_pane(
                         artist_style,
                     ));
                 } else {
+                    let display_title = if state.favorites.contains(&track.path) {
+                        format!("♥ {}", track.title)
+                    } else {
+                        track.title.clone()
+                    };
                     spans.push(Span::styled(
-                        pad_to_display_width(&track.title, rem),
+                        pad_to_display_width(&display_title, rem),
                         title_style,
                     ));
                 }
@@ -1435,6 +1752,29 @@ fn render_now_playing_bar(
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(state.theme.c_border()))
         .padding(Padding::horizontal(1));
+    let mut badges = Vec::new();
+    match state.ab_loop {
+        AbLoopState::PointA(_) => badges.push("A-?"),
+        AbLoopState::Active(_, _) => badges.push("A-B"),
+        AbLoopState::Off => {}
+    }
+    if state.muted {
+        badges.push("muted");
+    }
+    if let Some(ref timer) = state.sleep_timer_label {
+        badges.push(timer.as_str());
+    }
+    if !badges.is_empty() {
+        block = block.title_top(
+            Line::from(Span::styled(
+                format!(" {} ", badges.join(" · ")),
+                Style::default()
+                    .fg(state.theme.c_secondary())
+                    .add_modifier(Modifier::ITALIC),
+            ))
+            .alignment(Alignment::Right),
+        );
+    }
     if let Some((msg, color)) = state.status_display() {
         block = block.title_bottom(
             Line::from(Span::styled(
@@ -1772,7 +2112,7 @@ fn render_now_playing_bar(
 }
 
 fn render_help_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) {
-    let popup_w = 54u16.min(area.width.saturating_sub(4));
+    let popup_w = 78u16.min(area.width.saturating_sub(4));
     let popup_h = 22u16.min(area.height.saturating_sub(4));
     let x = area.x + (area.width.saturating_sub(popup_w)) / 2;
     let y = area.y + (area.height.saturating_sub(popup_h)) / 2;
@@ -1781,43 +2121,73 @@ fn render_help_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) {
 
     frame.render_widget(Clear, rect);
 
-    let bindings = [
-        ("j / k, ↑ / ↓", "move selection"),
-        ("g / G", "jump to top / bottom"),
+    let left = [
+        ("j/k, ↑/↓", "move selection"),
+        ("g / G", "top / bottom"),
+        ("Enter / 2x", "play selected"),
+        ("Space / x", "pause / stop"),
+        ("h/l, ←/→", "seek -5s / +5s"),
+        ("n / p", "next / prev"),
+        ("+ / - / m", "vol / mute"),
+        ("[ / ]", "rate -/+"),
+        ("s / r / b", "shf / rpt / A-B"),
         ("Q / Tab", "toggle queue"),
-        ("v / V", "toggle visualizer / fps"),
-        ("Enter / 2xClick", "play selected track"),
-        ("Space", "play / pause"),
-        ("x", "stop playback"),
-        ("h / l, ← / →", "seek -5s / +5s"),
-        ("n / p, > / <", "next / previous track"),
-        ("+ / -", "volume up / down"),
-        ("[ / ]", "playback rate down / up"),
-        ("s / r", "toggle shuffle / cycle repeat"),
-        ("a / d", "add / remove from queue"),
-        ("J / K, Drag", "reorder queue items"),
-        ("/", "fuzzy search library"),
-        ("o", "browse folder (/ to filter)"),
-        ("P", "playlists (save/load/del)"),
-        ("t", "themes & custom colors"),
-        ("H", "return to home screen"),
-        ("? / Esc / q", "help / close / quit"),
+        ("a / A / d", "add / next / del"),
+        ("C / J / K", "clear / reorder"),
+        ("v / V", "viz / viz fps"),
+    ];
+    let right = [
+        ("1..6", "all/art/alb/gen/fav/hist"),
+        ("S / R", "sort / rescan"),
+        ("f", "toggle favorite"),
+        ("i / E", "info / edit tags"),
+        ("L", "lyrics viewer"),
+        ("e / D", "equalizer / audio out"),
+        ("T / F / y", "sleep / xfade / rg"),
+        ("N", "desktop notify"),
+        ("/", "fuzzy search"),
+        ("o", "browse folders"),
+        ("P", "playlists (i/e m3u)"),
+        ("t", "themes & colors"),
+        ("H / ? / q", "home / help / quit"),
     ];
 
-    let lines: Vec<Line> = bindings
-        .iter()
-        .map(|(k, desc)| {
-            Line::from(vec![
-                Span::styled(format!("  {k:<16}"), Style::default().fg(state.theme.c_accent())),
+    let two_col = popup_w >= 68;
+    let mut lines = Vec::new();
+    if two_col {
+        for i in 0..left.len() {
+            let (lk, ld) = left[i];
+            let (rk, rd) = right[i];
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {lk:<11}"), Style::default().fg(state.theme.c_accent())),
                 Span::styled(
-                    *desc,
+                    format!("{ld:<23}"),
                     Style::default()
                         .fg(state.theme.c_ink_primary())
                         .add_modifier(Modifier::ITALIC),
                 ),
-            ])
-        })
-        .collect();
+                Span::styled(format!("{rk:<10}"), Style::default().fg(state.theme.c_accent())),
+                Span::styled(
+                    rd,
+                    Style::default()
+                        .fg(state.theme.c_ink_primary())
+                        .add_modifier(Modifier::ITALIC),
+                ),
+            ]));
+        }
+    } else {
+        for (k, d) in left.iter().chain(right.iter()) {
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {k:<12}"), Style::default().fg(state.theme.c_accent())),
+                Span::styled(
+                    *d,
+                    Style::default()
+                        .fg(state.theme.c_ink_primary())
+                        .add_modifier(Modifier::ITALIC),
+                ),
+            ]));
+        }
+    }
 
     let popup = Paragraph::new(lines).block(
         Block::default()
@@ -1829,7 +2199,8 @@ fn render_help_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) {
             ))
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(state.theme.c_accent())),
+            .border_style(Style::default().fg(state.theme.c_accent()))
+            .padding(Padding::vertical(1)),
     );
     frame.render_widget(popup, rect);
 }
@@ -1939,7 +2310,7 @@ fn render_playlists_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) 
         frame.render_widget(hint, chunks[2]);
     } else {
         let hint = Paragraph::new(Line::from(Span::styled(
-            "enter load  ·  c new  ·  w save  ·  d del",
+            "enter load · c new · w save · d del · i import · e m3u8",
             Style::default()
                 .fg(state.theme.c_ink_muted())
                 .add_modifier(Modifier::ITALIC),
@@ -2231,6 +2602,512 @@ fn render_themes_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) {
     }
 }
 
+fn render_track_info_overlay(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut UiState,
+    library: &Library,
+) {
+    let popup_w = 72u16.min(area.width.saturating_sub(4));
+    let popup_h = 16u16.min(area.height.saturating_sub(4));
+    let x = area.x + (area.width.saturating_sub(popup_w)) / 2;
+    let y = area.y + (area.height.saturating_sub(popup_h)) / 2;
+    let rect = Rect::new(x, y, popup_w, popup_h);
+    state.layout.overlay_rect = rect;
+    frame.render_widget(Clear, rect);
+
+    let outer = Block::default()
+        .title(Span::styled(
+            " track info ",
+            Style::default()
+                .fg(state.theme.c_accent())
+                .add_modifier(Modifier::ITALIC),
+        ))
+        .title_bottom(
+            Line::from(Span::styled(
+                " E edit tags · esc close ",
+                Style::default()
+                    .fg(state.theme.c_ink_muted())
+                    .add_modifier(Modifier::ITALIC),
+            ))
+            .alignment(Alignment::Right),
+        )
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(state.theme.c_accent()))
+        .padding(Padding::horizontal(1));
+    let inner = outer.inner(rect);
+    frame.render_widget(outer, rect);
+
+    let Some(track) = state.info_track_idx.and_then(|i| library.tracks().get(i)) else {
+        frame.render_widget(
+            Paragraph::new("no track selected")
+                .style(Style::default().fg(state.theme.c_ink_muted())),
+            inner,
+        );
+        return;
+    };
+
+    let art_cols = 20u16;
+    let art_rows = inner.height.saturating_sub(2).min(10);
+    let show_art = inner.width >= 48 && art_rows >= 4 && track.cover_art_path.is_some();
+    let meta_rect = if show_art {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(art_cols + 2), Constraint::Min(10)])
+            .split(inner);
+        if let Some(cover_path) = &track.cover_art_path {
+            let art_y = cols[0].y + inner.height.saturating_sub(art_rows) / 2;
+            let art_rect = Rect::new(cols[0].x, art_y, art_cols, art_rows);
+            state.layout.art_rect = art_rect;
+            if state.image_protocol == art::ImageProtocol::HalfBlock {
+                let cache_hit = state
+                    .art_cache
+                    .as_ref()
+                    .map(|(p, c, r, _)| p == cover_path && *c == art_cols && *r == art_rows)
+                    .unwrap_or(false);
+                if !cache_hit {
+                    if let Some(lines) =
+                        art::render_cover_art_lines(cover_path, art_cols, art_rows)
+                    {
+                        state.art_cache = Some((cover_path.clone(), art_cols, art_rows, lines));
+                    }
+                }
+                if let Some((p, _, _, lines)) = &state.art_cache {
+                    if p == cover_path {
+                        frame.render_widget(Paragraph::new(lines.clone()), art_rect);
+                    }
+                }
+            } else {
+                let cache_hit = state
+                    .native_art_cache
+                    .as_ref()
+                    .map(|(p, _)| p == cover_path)
+                    .unwrap_or(false);
+                if !cache_hit {
+                    if let Some(png) = art::encode_cover_png(cover_path) {
+                        state.native_art_cache = Some((cover_path.clone(), png));
+                    }
+                }
+            }
+        }
+        cols[1]
+    } else {
+        inner
+    };
+
+    let ext = track
+        .path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("audio")
+        .to_uppercase();
+    let size_mb = track.file_size as f64 / (1024.0 * 1024.0);
+    let sr = track
+        .sample_rate_hz
+        .map(|s| format!("{:.1} kHz", s as f64 / 1000.0))
+        .unwrap_or_else(|| "—".to_string());
+    let br = track
+        .bitrate_kbps
+        .map(|b| format!("{b} kbps"))
+        .unwrap_or_else(|| "—".to_string());
+    let ch = match track.channels {
+        Some(1) => "mono",
+        Some(2) => "stereo",
+        Some(_) => "multi",
+        None => "—",
+    };
+    let plays = state.history.play_count(&track.path);
+    let rows = vec![
+        ("title", track.title.clone()),
+        ("artist", track.artist.clone().unwrap_or_else(|| "—".to_string())),
+        ("album", track.album.clone().unwrap_or_else(|| "—".to_string())),
+        ("genre", track.genre.clone().unwrap_or_else(|| "—".to_string())),
+        ("format", format!("{ext} · {br} · {sr} · {ch}")),
+        ("size", format!("{size_mb:.2} MB · {plays} plays")),
+        ("path", track.path.to_string_lossy().into_owned()),
+    ];
+    let lines: Vec<Line> = rows
+        .into_iter()
+        .map(|(k, v)| {
+            Line::from(vec![
+                Span::styled(format!("{k:<8}"), Style::default().fg(state.theme.c_ink_muted())),
+                Span::styled(
+                    truncate_display_width(&v, meta_rect.width.saturating_sub(9) as usize),
+                    Style::default().fg(state.theme.c_ink_primary()),
+                ),
+            ])
+        })
+        .collect();
+    let meta_y = meta_rect.y + meta_rect.height.saturating_sub(lines.len() as u16) / 2;
+    frame.render_widget(
+        Paragraph::new(lines),
+        Rect::new(
+            meta_rect.x,
+            meta_y,
+            meta_rect.width,
+            meta_rect.height.saturating_sub(meta_y.saturating_sub(meta_rect.y)),
+        ),
+    );
+}
+
+fn render_lyrics_overlay(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut UiState,
+    player: &Player,
+) {
+    let popup_w = 64u16.min(area.width.saturating_sub(4));
+    let popup_h = 22u16.min(area.height.saturating_sub(4));
+    let x = area.x + (area.width.saturating_sub(popup_w)) / 2;
+    let y = area.y + (area.height.saturating_sub(popup_h)) / 2;
+    let rect = Rect::new(x, y, popup_w, popup_h);
+    state.layout.overlay_rect = rect;
+    frame.render_widget(Clear, rect);
+
+    let title = match &state.lyrics {
+        Some(l) if l.synced => format!(" lyrics · {} ", l.source),
+        Some(l) => format!(" lyrics · {} (unsynced) ", l.source),
+        None => " lyrics ".to_string(),
+    };
+    let outer = Block::default()
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(state.theme.c_accent())
+                .add_modifier(Modifier::ITALIC),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(state.theme.c_accent()))
+        .padding(Padding::horizontal(2));
+    let inner = outer.inner(rect);
+    frame.render_widget(outer, rect);
+
+    let Some(lyrics) = &state.lyrics else {
+        frame.render_widget(
+            Paragraph::new("no .lrc file or embedded lyrics found")
+                .alignment(Alignment::Center)
+                .style(
+                    Style::default()
+                        .fg(state.theme.c_ink_muted())
+                        .add_modifier(Modifier::ITALIC),
+                ),
+            inner,
+        );
+        return;
+    };
+
+    let active = lyrics.active_line_index(player.position());
+    let vh = inner.height as usize;
+    let start = if let Some(act) = active {
+        act.saturating_sub(vh / 2)
+    } else {
+        state.lyrics_scroll.min(lyrics.lines.len().saturating_sub(vh))
+    };
+
+    let lines: Vec<Line> = lyrics
+        .lines
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(vh)
+        .map(|(idx, line)| {
+            let is_act = active == Some(idx);
+            let style = if is_act {
+                Style::default()
+                    .fg(state.theme.c_accent())
+                    .add_modifier(Modifier::BOLD | Modifier::ITALIC)
+            } else {
+                Style::default().fg(state.theme.c_ink_muted())
+            };
+            Line::from(Span::styled(
+                truncate_display_width(&line.text, inner.width as usize),
+                style,
+            ))
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), inner);
+}
+
+fn render_equalizer_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) {
+    let popup_w = 52u16.min(area.width.saturating_sub(4));
+    let popup_h = 13u16.min(area.height.saturating_sub(4));
+    let x = area.x + (area.width.saturating_sub(popup_w)) / 2;
+    let y = area.y + (area.height.saturating_sub(popup_h)) / 2;
+    let rect = Rect::new(x, y, popup_w, popup_h);
+    state.layout.overlay_rect = rect;
+    frame.render_widget(Clear, rect);
+
+    let preset_name = EQ_PRESETS
+        .get(state.eq_preset_idx)
+        .map(|(n, _)| *n)
+        .unwrap_or("Custom");
+    let outer = Block::default()
+        .title(Span::styled(
+            format!(" equalizer · {preset_name} "),
+            Style::default()
+                .fg(state.theme.c_accent())
+                .add_modifier(Modifier::ITALIC),
+        ))
+        .title_bottom(
+            Line::from(Span::styled(
+                " ↑/↓ band · ←/→ gain · p preset · 0 flat ",
+                Style::default()
+                    .fg(state.theme.c_ink_muted())
+                    .add_modifier(Modifier::ITALIC),
+            ))
+            .alignment(Alignment::Center),
+        )
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(state.theme.c_accent()))
+        .padding(Padding::horizontal(2));
+    let inner = outer.inner(rect);
+    frame.render_widget(outer, rect);
+
+    if inner.height < 1 || inner.width < 16 {
+        return;
+    }
+
+    const SLIDER_W: usize = 25; // exact 1 column per dB for -12..=+12
+    const CENTER: usize = 12;
+    let label_w: usize = 9; // "▸ " (2) + freq (7)
+    let value_w: usize = 8; // "  +0 dB" (7-8)
+    let content_w = (label_w + SLIDER_W + value_w) as u16;
+    let x_off = inner.width.saturating_sub(content_w) / 2;
+    let y_off = inner.height.saturating_sub(EQ_FREQS.len() as u16) / 2;
+    let slider_w = SLIDER_W
+        .min(inner.width.saturating_sub((label_w + value_w) as u16) as usize)
+        .max(1);
+
+    let mut lines = Vec::with_capacity(EQ_FREQS.len());
+    for (i, freq) in EQ_FREQS.iter().enumerate() {
+        let gain = state.eq_bands[i].clamp(-12, 12);
+        let selected = i == state.eq_selected_band;
+        let row_y = inner.y + y_off + i as u16;
+        let slider_x = inner.x + x_off + label_w as u16;
+        if row_y < inner.y + inner.height {
+            state.layout.eq_slider_rects[i] = Rect::new(slider_x, row_y, slider_w as u16, 1);
+        }
+
+        let pos = if slider_w == SLIDER_W {
+            (gain + 12) as usize
+        } else {
+            (((gain + 12) as usize) * slider_w.saturating_sub(1)) / 24
+        };
+        let center = if slider_w == SLIDER_W {
+            CENTER
+        } else {
+            slider_w / 2
+        };
+
+        let active_style = Style::default().fg(if selected {
+            state.theme.c_accent()
+        } else {
+            state.theme.c_secondary()
+        });
+        let knob_style = if selected {
+            Style::default()
+                .fg(state.theme.c_accent())
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(state.theme.c_ink_primary())
+        };
+        let track_style = Style::default().fg(state.theme.c_border());
+        let center_style = Style::default().fg(state.theme.c_ink_muted());
+
+        let fg = if selected {
+            state.theme.c_accent()
+        } else {
+            state.theme.c_ink_primary()
+        };
+        let mut spans = vec![
+            Span::styled(
+                if selected { "▸ " } else { "  " },
+                Style::default().fg(state.theme.c_accent()),
+            ),
+            Span::styled(format!("{freq:<7}"), Style::default().fg(fg)),
+        ];
+
+        let lo = pos.min(center);
+        let hi = pos.max(center);
+        for p in 0..slider_w {
+            if p == pos {
+                spans.push(Span::styled("●", knob_style));
+            } else if p >= lo && p <= hi {
+                spans.push(Span::styled("━", active_style));
+            } else if p == center {
+                spans.push(Span::styled("┼", center_style));
+            } else {
+                spans.push(Span::styled("─", track_style));
+            }
+        }
+
+        spans.push(Span::styled(
+            format!("  {gain:+3} dB"),
+            Style::default().fg(if selected {
+                state.theme.c_ink_primary()
+            } else {
+                state.theme.c_ink_muted()
+            }),
+        ));
+        lines.push(Line::from(spans));
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines),
+        Rect::new(
+            inner.x + x_off,
+            inner.y + y_off,
+            inner.width.saturating_sub(x_off),
+            inner.height.saturating_sub(y_off),
+        ),
+    );
+}
+
+fn render_audio_devices_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) {
+    let popup_w = 60u16.min(area.width.saturating_sub(4));
+    let popup_h = 16u16.min(area.height.saturating_sub(4));
+    let x = area.x + (area.width.saturating_sub(popup_w)) / 2;
+    let y = area.y + (area.height.saturating_sub(popup_h)) / 2;
+    let rect = Rect::new(x, y, popup_w, popup_h);
+    state.layout.overlay_rect = rect;
+    frame.render_widget(Clear, rect);
+
+    let outer = Block::default()
+        .title(Span::styled(
+            " audio output ",
+            Style::default()
+                .fg(state.theme.c_accent())
+                .add_modifier(Modifier::ITALIC),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(state.theme.c_accent()))
+        .padding(Padding::horizontal(1));
+    let inner = outer.inner(rect);
+    frame.render_widget(outer, rect);
+
+    let items: Vec<ListItem> = state
+        .audio_devices
+        .iter()
+        .map(|d| {
+            let active = d.name == state.current_audio_device;
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    if active { "▸ " } else { "  " },
+                    Style::default().fg(state.theme.c_accent()),
+                ),
+                Span::styled(
+                    truncate_display_width(&d.description, inner.width.saturating_sub(4) as usize),
+                    Style::default().fg(if active {
+                        state.theme.c_accent()
+                    } else {
+                        state.theme.c_ink_primary()
+                    }),
+                ),
+            ]))
+        })
+        .collect();
+    state.layout.overlay_list_inner = inner;
+    let list = List::new(items).highlight_style(
+        Style::default()
+            .bg(state.theme.c_selected_bg())
+            .add_modifier(Modifier::BOLD),
+    );
+    frame.render_stateful_widget(list, inner, &mut state.audio_device_state);
+}
+
+fn render_tag_editor_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) {
+    let popup_w = 58u16.min(area.width.saturating_sub(4));
+    let popup_h = 13u16.min(area.height.saturating_sub(4));
+    let x = area.x + (area.width.saturating_sub(popup_w)) / 2;
+    let y = area.y + (area.height.saturating_sub(popup_h)) / 2;
+    let rect = Rect::new(x, y, popup_w, popup_h);
+    state.layout.overlay_rect = rect;
+    frame.render_widget(Clear, rect);
+
+    let outer = Block::default()
+        .title(Span::styled(
+            " edit tags ",
+            Style::default()
+                .fg(state.theme.c_accent())
+                .add_modifier(Modifier::ITALIC),
+        ))
+        .title_bottom(
+            Line::from(Span::styled(
+                " tab next · enter save · esc cancel ",
+                Style::default()
+                    .fg(state.theme.c_ink_muted())
+                    .add_modifier(Modifier::ITALIC),
+            ))
+            .alignment(Alignment::Center),
+        )
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(state.theme.c_accent()))
+        .padding(Padding::horizontal(2));
+    let inner = outer.inner(rect);
+    frame.render_widget(outer, rect);
+
+    let val_budget = inner.width.saturating_sub(12) as usize;
+    let lines: Vec<Line> = TAG_FIELD_LABELS
+        .iter()
+        .enumerate()
+        .map(|(i, label)| {
+            let focused = i == state.tag_edit_focus;
+            let raw = state.tag_edit_fields[i].as_str();
+            let shown = if focused {
+                let avail = val_budget.saturating_sub(1);
+                if display_width(raw) <= avail {
+                    format!("{raw}_")
+                } else {
+                    let mut rev_out = String::new();
+                    let mut used = 0usize;
+                    let limit = avail.saturating_sub(1);
+                    for ch in raw.chars().rev() {
+                        let mut buf = [0u8; 4];
+                        let cw = display_width(ch.encode_utf8(&mut buf));
+                        if used + cw > limit {
+                            break;
+                        }
+                        rev_out.push(ch);
+                        used += cw;
+                    }
+                    let tail: String = rev_out.chars().rev().collect();
+                    format!("…{tail}_")
+                }
+            } else {
+                truncate_display_width(raw, val_budget)
+            };
+            Line::from(vec![
+                Span::styled(
+                    if focused { "▸ " } else { "  " },
+                    Style::default().fg(state.theme.c_accent()),
+                ),
+                Span::styled(
+                    format!("{label:<9}"),
+                    Style::default().fg(state.theme.c_ink_muted()),
+                ),
+                Span::styled(
+                    shown,
+                    Style::default().fg(if focused {
+                        state.theme.c_ink_primary()
+                    } else {
+                        state.theme.c_secondary()
+                    }),
+                ),
+            ])
+        })
+        .collect();
+    let y_off = inner.height.saturating_sub(lines.len() as u16) / 2;
+    frame.render_widget(
+        Paragraph::new(lines),
+        Rect::new(inner.x, inner.y + y_off, inner.width, inner.height.saturating_sub(y_off)),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2252,6 +3129,9 @@ mod tests {
             mtime_secs: 0,
             file_size: 0,
             cover_art_path: None,
+            bitrate_kbps: None,
+            sample_rate_hz: None,
+            channels: None,
         });
         lib.add_track(Track {
             path: PathBuf::from("/music/rain.mp3"),
@@ -2265,6 +3145,9 @@ mod tests {
             mtime_secs: 0,
             file_size: 0,
             cover_art_path: None,
+            bitrate_kbps: None,
+            sample_rate_hz: None,
+            channels: None,
         });
         lib
     }
@@ -2399,6 +3282,11 @@ mod tests {
             (90, 24, Screen::Home, false, false, InputMode::BrowseSearch),
             (90, 24, Screen::Home, false, false, InputMode::Themes),
             (90, 24, Screen::Home, false, false, InputMode::ThemeCustom),
+            (90, 24, Screen::Player, false, false, InputMode::TrackInfo),
+            (90, 24, Screen::Player, false, false, InputMode::Lyrics),
+            (90, 24, Screen::Player, false, false, InputMode::Equalizer),
+            (90, 24, Screen::Player, false, false, InputMode::AudioDevices),
+            (90, 24, Screen::Player, false, false, InputMode::TagEdit),
         ] {
             state.screen = screen;
             state.show_queue = show_q;

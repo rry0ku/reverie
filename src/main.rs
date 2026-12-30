@@ -14,17 +14,87 @@ use crossterm::event::{self, Event, MouseButton, MouseEventKind};
 
 use crate::config::playlists as pl_store;
 use crate::config::session::SessionState;
-use crate::input::{Action, InputMode, MouseAction, MouseState, map_key_event};
-use crate::library::{Library, extract_metadata, path_to_file_url};
+use crate::config::settings::{AppConfig, FavoritesStore, HistoryStore};
+use crate::input::{Action, InputMode, MouseAction, MouseState, map_key_event_with_overrides};
+use crate::library::{Library, extract_metadata, load_lyrics, path_to_file_url, write_track_tags};
 use crate::mpris::{
     MprisCommand, MprisHandle, MprisPlaylistInfo, MprisSnapshot, MprisTrackInfo, fallback_title,
     index_from_track_id, track_id_for_index,
 };
-use crate::player::{PlaybackStatus, Player, PlayerEvent, Visualizer};
+use crate::player::{AbLoopState, EQ_PRESETS, PlaybackStatus, Player, PlayerEvent, Visualizer};
 use crate::ui::{
-    BrowserEntryKind, ControlId, FocusPane, HomeItem, Screen, TerminalGuard, Theme, UiState,
-    format_hex, parse_hex,
+    BrowserEntryKind, ControlId, FocusPane, HomeItem, LibraryView, Screen, TerminalGuard, Theme,
+    UiState, format_hex, parse_hex,
 };
+
+#[derive(Debug, Clone, Copy)]
+enum SleepTimer {
+    Off,
+    Until(Instant, u64),
+    EndOfTrack,
+}
+
+impl SleepTimer {
+    fn cycle(self) -> Self {
+        match self {
+            Self::Off => Self::Until(Instant::now() + Duration::from_secs(15 * 60), 15),
+            Self::Until(_, 15) => Self::Until(Instant::now() + Duration::from_secs(30 * 60), 30),
+            Self::Until(_, 30) => Self::Until(Instant::now() + Duration::from_secs(60 * 60), 60),
+            Self::Until(_, _) => Self::EndOfTrack,
+            Self::EndOfTrack => Self::Off,
+        }
+    }
+
+    fn label(self) -> Option<String> {
+        match self {
+            Self::Off => None,
+            Self::EndOfTrack => Some("⏱ eot".to_string()),
+            Self::Until(deadline, _) => {
+                let secs = deadline.saturating_duration_since(Instant::now()).as_secs();
+                let mins = (secs + 59) / 60;
+                Some(format!("⏱ {mins}m"))
+            }
+        }
+    }
+}
+
+fn send_track_notification(track: &crate::library::Track, enabled: bool) {
+    if !enabled {
+        return;
+    }
+    let body = track.artist.as_deref().unwrap_or("");
+    let mut cmd = std::process::Command::new("notify-send");
+    cmd.args(["-a", "reverie", "-t", "3500"]);
+    if let Some(cover) = &track.cover_art_path {
+        if cover.is_file() {
+            cmd.arg("-i").arg(cover);
+        }
+    }
+    cmd.arg(&track.title).arg(body);
+    cmd.stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let _ = cmd.spawn();
+}
+
+fn notify_and_record_current(
+    player: &Player,
+    library: &Library,
+    ui: &mut UiState,
+    cfg: &AppConfig,
+) {
+    let Some(path) = player.queue().current_path() else {
+        return;
+    };
+    ui.history.record_play(path);
+    let _ = ui.history.save(&config::history_path());
+    if let Some(track) = library.get_by_path(path) {
+        send_track_notification(track, cfg.notifications);
+    }
+    if ui.mode == InputMode::Lyrics {
+        ui.lyrics = load_lyrics(path);
+        ui.lyrics_scroll = 0;
+    }
+}
 
 fn effective_duration(player: &Player, library: &Library) -> f64 {
     let mpv_dur = player.duration();
@@ -130,6 +200,31 @@ fn action_mutates_player_state(action: &Action) -> bool {
             | Action::OpenPlaylists
             | Action::OpenBrowser
             | Action::OpenThemes
+            | Action::OpenTrackInfo
+            | Action::ToggleLyrics
+            | Action::OpenEqualizer
+            | Action::OpenAudioDevices
+            | Action::OpenTagEditor
+            | Action::SetLibraryView(_)
+            | Action::CycleSort
+            | Action::CategoryBack
+            | Action::ToggleFavorite
+            | Action::CycleSleepTimer
+            | Action::CycleCrossfade
+            | Action::ToggleNotifications
+            | Action::PlaylistExportM3u
+            | Action::PlaylistImportM3u
+            | Action::EqPrevBand
+            | Action::EqNextBand
+            | Action::EqGainUp
+            | Action::EqGainDown
+            | Action::EqCyclePreset
+            | Action::EqReset
+            | Action::AudioDeviceSelect
+            | Action::TagNextField
+            | Action::TagPrevField
+            | Action::TagChar(_)
+            | Action::TagBackspace
             | Action::ThemeApply
             | Action::ThemeCustomize
             | Action::ThemeHueLeft
@@ -479,6 +574,9 @@ fn handle_action(
     visualizer: &mut Visualizer,
     active_paths: &mut Vec<PathBuf>,
     pending_seek: &mut Option<f64>,
+    cfg: &mut AppConfig,
+    favorites: &mut FavoritesStore,
+    sleep_timer: &mut SleepTimer,
 ) -> Result<bool> {
     if ui.screen == Screen::Home && ui.mode == InputMode::Normal {
         match action {
@@ -539,6 +637,21 @@ fn handle_action(
                     preview_selected_theme(ui);
                 }
                 InputMode::ThemeCustom => ui.move_theme_slot_selection(-1),
+                InputMode::Lyrics => ui.lyrics_scroll = ui.lyrics_scroll.saturating_sub(1),
+                InputMode::AudioDevices => {
+                    let len = ui.audio_devices.len();
+                    if len > 0 {
+                        let cur = ui.audio_device_state.selected().unwrap_or(0);
+                        ui.audio_device_state.select(Some(cur.saturating_sub(1)));
+                    }
+                }
+                _ if ui.is_browsing_categories() && ui.focus == FocusPane::Library => {
+                    let len = ui.categories.len();
+                    if len > 0 {
+                        let cur = ui.category_state.selected().unwrap_or(0);
+                        ui.category_state.select(Some(cur.saturating_sub(1)));
+                    }
+                }
                 _ => ui.move_selection(-1, player.queue().len()),
             }
             ui.dirty = true;
@@ -552,6 +665,21 @@ fn handle_action(
                     preview_selected_theme(ui);
                 }
                 InputMode::ThemeCustom => ui.move_theme_slot_selection(1),
+                InputMode::Lyrics => ui.lyrics_scroll = ui.lyrics_scroll.saturating_add(1),
+                InputMode::AudioDevices => {
+                    let len = ui.audio_devices.len();
+                    if len > 0 {
+                        let cur = ui.audio_device_state.selected().unwrap_or(0);
+                        ui.audio_device_state.select(Some((cur + 1).min(len - 1)));
+                    }
+                }
+                _ if ui.is_browsing_categories() && ui.focus == FocusPane::Library => {
+                    let len = ui.categories.len();
+                    if len > 0 {
+                        let cur = ui.category_state.selected().unwrap_or(0);
+                        ui.category_state.select(Some((cur + 1).min(len - 1)));
+                    }
+                }
                 _ => ui.move_selection(1, player.queue().len()),
             }
             ui.dirty = true;
@@ -563,6 +691,15 @@ fn handle_action(
                 InputMode::Themes => {
                     ui.move_theme_selection(-8);
                     preview_selected_theme(ui);
+                }
+                InputMode::Lyrics => ui.lyrics_scroll = ui.lyrics_scroll.saturating_sub(10),
+                InputMode::AudioDevices => {
+                    let cur = ui.audio_device_state.selected().unwrap_or(0);
+                    ui.audio_device_state.select(Some(cur.saturating_sub(8)));
+                }
+                _ if ui.is_browsing_categories() && ui.focus == FocusPane::Library => {
+                    let cur = ui.category_state.selected().unwrap_or(0);
+                    ui.category_state.select(Some(cur.saturating_sub(10)));
                 }
                 _ => ui.move_selection(-10, player.queue().len()),
             }
@@ -576,6 +713,23 @@ fn handle_action(
                     ui.move_theme_selection(8);
                     preview_selected_theme(ui);
                 }
+                InputMode::Lyrics => ui.lyrics_scroll = ui.lyrics_scroll.saturating_add(10),
+                InputMode::AudioDevices => {
+                    let len = ui.audio_devices.len();
+                    if len > 0 {
+                        let cur = ui.audio_device_state.selected().unwrap_or(0);
+                        ui.audio_device_state
+                            .select(Some(cur.saturating_add(8).min(len - 1)));
+                    }
+                }
+                _ if ui.is_browsing_categories() && ui.focus == FocusPane::Library => {
+                    let len = ui.categories.len();
+                    if len > 0 {
+                        let cur = ui.category_state.selected().unwrap_or(0);
+                        ui.category_state
+                            .select(Some(cur.saturating_add(10).min(len - 1)));
+                    }
+                }
                 _ => ui.move_selection(10, player.queue().len()),
             }
             ui.dirty = true;
@@ -588,6 +742,17 @@ fn handle_action(
                     ui.move_theme_selection(isize::MIN / 2);
                     preview_selected_theme(ui);
                 }
+                InputMode::Lyrics => ui.lyrics_scroll = 0,
+                InputMode::AudioDevices => {
+                    if !ui.audio_devices.is_empty() {
+                        ui.audio_device_state.select(Some(0));
+                    }
+                }
+                _ if ui.is_browsing_categories() && ui.focus == FocusPane::Library => {
+                    if !ui.categories.is_empty() {
+                        ui.category_state.select(Some(0));
+                    }
+                }
                 _ => ui.jump_selection(true, player.queue().len()),
             }
             ui.dirty = true;
@@ -599,6 +764,21 @@ fn handle_action(
                 InputMode::Themes => {
                     ui.move_theme_selection(isize::MAX / 2);
                     preview_selected_theme(ui);
+                }
+                InputMode::Lyrics => {
+                    if let Some(ref l) = ui.lyrics {
+                        ui.lyrics_scroll = l.lines.len();
+                    }
+                }
+                InputMode::AudioDevices => {
+                    if !ui.audio_devices.is_empty() {
+                        ui.audio_device_state.select(Some(ui.audio_devices.len() - 1));
+                    }
+                }
+                _ if ui.is_browsing_categories() && ui.focus == FocusPane::Library => {
+                    if !ui.categories.is_empty() {
+                        ui.category_state.select(Some(ui.categories.len() - 1));
+                    }
                 }
                 _ => ui.jump_selection(false, player.queue().len()),
             }
@@ -615,7 +795,17 @@ fn handle_action(
         Action::PlaySelected => {
             match ui.focus {
                 FocusPane::Library => {
-                    if let Some(row_idx) = ui.library_state.selected() {
+                    if ui.is_browsing_categories() {
+                        if let Some((name, _)) = ui
+                            .category_state
+                            .selected()
+                            .and_then(|i| ui.categories.get(i))
+                            .cloned()
+                        {
+                            ui.category_filter = Some(name);
+                            ui.update_filter(library);
+                        }
+                    } else if let Some(row_idx) = ui.library_state.selected() {
                         play_library_row(player, library, ui, row_idx);
                     }
                 }
@@ -626,6 +816,350 @@ fn handle_action(
                     }
                 }
             }
+            ui.dirty = true;
+        }
+        Action::CategoryBack => {
+            if ui.category_filter.take().is_some() {
+                ui.update_filter(library);
+                ui.dirty = true;
+            }
+        }
+        Action::SetLibraryView(idx) => {
+            ui.library_view = LibraryView::from_index(idx);
+            ui.category_filter = None;
+            ui.focus = FocusPane::Library;
+            ui.update_filter(library);
+            ui.set_status(ui.library_view.label());
+            ui.dirty = true;
+        }
+        Action::CycleSort => {
+            ui.sort_mode = ui.sort_mode.cycle();
+            ui.update_filter(library);
+            ui.set_status(format!("sort: {}", ui.sort_mode.label()));
+            ui.dirty = true;
+        }
+        Action::ToggleFavorite => {
+            let target = if ui.focus == FocusPane::Library && !ui.is_browsing_categories() {
+                ui.selected_library_track_index()
+                    .and_then(|i| library.tracks().get(i))
+                    .map(|t| t.path.clone())
+            } else {
+                player.queue().current_path().map(PathBuf::from)
+            };
+            if let Some(path) = target {
+                let on = favorites.toggle(&path);
+                let _ = favorites.save(&config::favorites_path());
+                ui.favorites = favorites.as_set().clone();
+                if ui.library_view == LibraryView::Favorites {
+                    ui.update_filter(library);
+                }
+                ui.set_status(if on { "favorited" } else { "unfavorited" });
+                ui.dirty = true;
+            }
+        }
+        Action::ToggleMute => {
+            if let Ok(muted) = player.toggle_mute() {
+                ui.muted = muted;
+                ui.set_status(if muted { "muted" } else { "unmuted" });
+                ui.dirty = true;
+            }
+        }
+        Action::PlayNext => {
+            if ui.focus == FocusPane::Library && !ui.is_browsing_categories() {
+                if let Some(lib_idx) = ui.selected_library_track_index() {
+                    if let Some(track) = library.tracks().get(lib_idx) {
+                        let insert_at = player
+                            .queue()
+                            .current_index()
+                            .map(|c| c + 1)
+                            .unwrap_or(0);
+                        let _ = player.insert_in_queue(insert_at, track.path.clone());
+                        ui.clamp_selections(player.queue().len());
+                        ui.set_status(format!("next: {}", track.display_title()));
+                    }
+                }
+            }
+            ui.dirty = true;
+        }
+        Action::ClearQueue => {
+            player.queue_mut().clear();
+            let _ = player.stop();
+            ui.clamp_selections(0);
+            ui.set_status("queue cleared");
+            ui.dirty = true;
+        }
+        Action::CycleAbLoop => {
+            if let Ok(state) = player.cycle_ab_loop() {
+                ui.ab_loop = state;
+                match state {
+                    AbLoopState::Off => ui.set_status("loop off"),
+                    AbLoopState::PointA(a) => ui.set_status(format!("loop A @ {a:.1}s")),
+                    AbLoopState::Active(a, b) => ui.set_status(format!("loop {a:.1}–{b:.1}s")),
+                }
+                ui.dirty = true;
+            }
+        }
+        Action::CycleSleepTimer => {
+            *sleep_timer = sleep_timer.cycle();
+            ui.sleep_timer_label = sleep_timer.label();
+            let msg = match *sleep_timer {
+                SleepTimer::Off => "sleep timer off".to_string(),
+                SleepTimer::EndOfTrack => "sleep: end of track".to_string(),
+                SleepTimer::Until(_, m) => format!("sleep: {m} min"),
+            };
+            ui.set_status(msg);
+            ui.dirty = true;
+        }
+        Action::CycleCrossfade => {
+            let secs = cfg.cycle_crossfade();
+            let _ = cfg.save(&config::config_path());
+            if secs == 0 {
+                player.set_volume_multiplier(1.0);
+                ui.set_status("crossfade off");
+            } else {
+                ui.set_status(format!("crossfade {secs}s"));
+            }
+            ui.dirty = true;
+        }
+        Action::CycleReplayGain => {
+            cfg.replaygain = cfg.replaygain.cycle();
+            let _ = player.set_replaygain(cfg.replaygain);
+            let _ = cfg.save(&config::config_path());
+            ui.set_status(format!("replaygain: {}", cfg.replaygain));
+            ui.dirty = true;
+        }
+        Action::ToggleNotifications => {
+            cfg.notifications = !cfg.notifications;
+            let _ = cfg.save(&config::config_path());
+            ui.set_status(if cfg.notifications {
+                "notifications on"
+            } else {
+                "notifications off"
+            });
+            ui.dirty = true;
+        }
+        Action::RescanLibrary => {
+            let paths = if !active_paths.is_empty() {
+                active_paths.clone()
+            } else {
+                cfg.library_paths.clone()
+            };
+            if paths.is_empty() {
+                ui.set_status("no library folder to rescan");
+            } else if let Ok(scanned) = Library::scan_paths(
+                &paths,
+                &config::library_cache_path(),
+                &config::cover_cache_dir(),
+            ) {
+                *library = scanned;
+                ui.update_filter(library);
+                ui.set_status(format!("rescanned {} tracks", library.len()));
+            }
+            ui.dirty = true;
+        }
+        Action::OpenTrackInfo => {
+            let idx = if ui.focus == FocusPane::Library && !ui.is_browsing_categories() {
+                ui.selected_library_track_index()
+            } else {
+                player
+                    .queue()
+                    .current_path()
+                    .and_then(|p| library.tracks().iter().position(|t| t.path == p))
+            };
+            if idx.is_some() {
+                ui.info_track_idx = idx;
+                ui.mode = InputMode::TrackInfo;
+            }
+            ui.dirty = true;
+        }
+        Action::ToggleLyrics => {
+            if ui.mode == InputMode::Lyrics {
+                ui.mode = InputMode::Normal;
+            } else if let Some(path) = player.queue().current_path() {
+                ui.lyrics = load_lyrics(path);
+                ui.lyrics_scroll = 0;
+                ui.mode = InputMode::Lyrics;
+            } else {
+                ui.set_status("nothing playing");
+            }
+            ui.dirty = true;
+        }
+        Action::OpenEqualizer => {
+            ui.eq_bands = cfg.eq_bands;
+            ui.mode = InputMode::Equalizer;
+            ui.dirty = true;
+        }
+        Action::EqPrevBand => {
+            ui.eq_selected_band = ui.eq_selected_band.saturating_sub(1);
+            ui.dirty = true;
+        }
+        Action::EqNextBand => {
+            ui.eq_selected_band = (ui.eq_selected_band + 1).min(4);
+            ui.dirty = true;
+        }
+        Action::EqGainUp => {
+            let i = ui.eq_selected_band;
+            ui.eq_bands[i] = (ui.eq_bands[i] + 1).clamp(-12, 12);
+            ui.eq_preset_idx = EQ_PRESETS.len();
+            cfg.eq_bands = ui.eq_bands;
+            cfg.eq_preset = "Custom".to_string();
+            let _ = player.apply_equalizer(&cfg.eq_bands);
+            let _ = cfg.save(&config::config_path());
+            ui.dirty = true;
+        }
+        Action::EqGainDown => {
+            let i = ui.eq_selected_band;
+            ui.eq_bands[i] = (ui.eq_bands[i] - 1).clamp(-12, 12);
+            ui.eq_preset_idx = EQ_PRESETS.len();
+            cfg.eq_bands = ui.eq_bands;
+            cfg.eq_preset = "Custom".to_string();
+            let _ = player.apply_equalizer(&cfg.eq_bands);
+            let _ = cfg.save(&config::config_path());
+            ui.dirty = true;
+        }
+        Action::EqCyclePreset => {
+            ui.eq_preset_idx = (ui.eq_preset_idx + 1) % EQ_PRESETS.len();
+            let (name, bands) = EQ_PRESETS[ui.eq_preset_idx];
+            ui.eq_bands = bands;
+            cfg.eq_bands = bands;
+            cfg.eq_preset = name.to_string();
+            let _ = player.apply_equalizer(&bands);
+            let _ = cfg.save(&config::config_path());
+            ui.dirty = true;
+        }
+        Action::EqReset => {
+            ui.eq_preset_idx = 0;
+            ui.eq_bands = [0; 5];
+            cfg.eq_bands = [0; 5];
+            cfg.eq_preset = "Flat".to_string();
+            let _ = player.apply_equalizer(&[0; 5]);
+            let _ = cfg.save(&config::config_path());
+            ui.dirty = true;
+        }
+        Action::OpenAudioDevices => {
+            ui.audio_devices = player.list_audio_devices();
+            ui.current_audio_device = player.current_audio_device();
+            let pos = ui
+                .audio_devices
+                .iter()
+                .position(|d| d.name == ui.current_audio_device)
+                .unwrap_or(0);
+            ui.audio_device_state.select(Some(pos));
+            ui.mode = InputMode::AudioDevices;
+            ui.dirty = true;
+        }
+        Action::AudioDeviceSelect => {
+            if let Some(dev) = ui
+                .audio_device_state
+                .selected()
+                .and_then(|i| ui.audio_devices.get(i))
+            {
+                let name = dev.name.clone();
+                let desc = dev.description.clone();
+                if player.set_audio_device(&name).is_ok() {
+                    ui.current_audio_device = name;
+                    ui.set_status(format!("output: {desc}"));
+                }
+            }
+            ui.mode = InputMode::Normal;
+            ui.dirty = true;
+        }
+        Action::OpenTagEditor => {
+            let track = if ui.mode == InputMode::TrackInfo {
+                ui.info_track_idx.and_then(|i| library.tracks().get(i))
+            } else if ui.focus == FocusPane::Library && !ui.is_browsing_categories() {
+                ui.selected_library_track_index()
+                    .and_then(|i| library.tracks().get(i))
+            } else {
+                player
+                    .queue()
+                    .current_path()
+                    .and_then(|p| library.get_by_path(p))
+            };
+            if let Some(t) = track {
+                ui.tag_edit_path = Some(t.path.clone());
+                ui.tag_edit_fields = [
+                    t.title.clone(),
+                    t.artist.clone().unwrap_or_default(),
+                    t.album.clone().unwrap_or_default(),
+                    t.genre.clone().unwrap_or_default(),
+                    t.track_number.map(|n| n.to_string()).unwrap_or_default(),
+                ];
+                ui.tag_edit_focus = 0;
+                ui.mode = InputMode::TagEdit;
+            }
+            ui.dirty = true;
+        }
+        Action::TagNextField => {
+            ui.tag_edit_focus = (ui.tag_edit_focus + 1) % 5;
+            ui.dirty = true;
+        }
+        Action::TagPrevField => {
+            ui.tag_edit_focus = if ui.tag_edit_focus == 0 {
+                4
+            } else {
+                ui.tag_edit_focus - 1
+            };
+            ui.dirty = true;
+        }
+        Action::TagChar(c) => {
+            ui.tag_edit_fields[ui.tag_edit_focus].push(c);
+            ui.dirty = true;
+        }
+        Action::TagBackspace => {
+            ui.tag_edit_fields[ui.tag_edit_focus].pop();
+            ui.dirty = true;
+        }
+        Action::TagSave => {
+            if let Some(path) = ui.tag_edit_path.take() {
+                let title = ui.tag_edit_fields[0].trim();
+                let artist = (!ui.tag_edit_fields[1].trim().is_empty())
+                    .then_some(ui.tag_edit_fields[1].trim());
+                let album = (!ui.tag_edit_fields[2].trim().is_empty())
+                    .then_some(ui.tag_edit_fields[2].trim());
+                let genre = (!ui.tag_edit_fields[3].trim().is_empty())
+                    .then_some(ui.tag_edit_fields[3].trim());
+                let num = ui.tag_edit_fields[4].trim().parse::<u32>().ok();
+                match write_track_tags(&path, title, artist, album, genre, num) {
+                    Ok(()) => {
+                        let updated = extract_metadata(&path, &config::cover_cache_dir());
+                        library.add_track(updated);
+                        ui.update_filter(library);
+                        ui.set_status("tags saved");
+                    }
+                    Err(err) => ui.set_status(format!("tag error: {err}")),
+                }
+            }
+            ui.mode = InputMode::Normal;
+            ui.dirty = true;
+        }
+        Action::PlaylistExportM3u => {
+            if let Some(pl) = ui
+                .playlist_state
+                .selected()
+                .and_then(|i| ui.playlists.get(i))
+            {
+                match pl_store::export_m3u8(&config::playlists_dir(), pl) {
+                    Ok(p) => ui.set_status(format!(
+                        "exported {}",
+                        p.file_name().and_then(|n| n.to_str()).unwrap_or("m3u8")
+                    )),
+                    Err(err) => ui.set_status(format!("export error: {err}")),
+                }
+            }
+            ui.dirty = true;
+        }
+        Action::PlaylistImportM3u => {
+            let mut imported = pl_store::import_m3u_from_dir(
+                &config::playlists_dir(),
+                &config::playlists_dir(),
+            );
+            if let Some(music_dir) = config::default_music_dir() {
+                imported += pl_store::import_m3u_from_dir(&music_dir, &config::playlists_dir());
+            }
+            ui.playlists = pl_store::list_playlists(&config::playlists_dir());
+            ui.clamp_playlist_selection();
+            ui.set_status(format!("imported {imported} m3u playlist(s)"));
             ui.dirty = true;
         }
         Action::TogglePause => {
@@ -1022,7 +1556,13 @@ fn handle_action(
                     ui.update_filter(library);
                     ui.mode = InputMode::Normal;
                 }
-                InputMode::Help | InputMode::Playlists => {
+                InputMode::Help
+                | InputMode::Playlists
+                | InputMode::TrackInfo
+                | InputMode::Lyrics
+                | InputMode::Equalizer
+                | InputMode::AudioDevices
+                | InputMode::TagEdit => {
                     ui.mode = InputMode::Normal;
                 }
                 InputMode::Themes => {
@@ -1059,6 +1599,8 @@ fn handle_action(
                 InputMode::Normal => {
                     if !ui.search_query.is_empty() {
                         ui.search_query.clear();
+                        ui.update_filter(library);
+                    } else if ui.category_filter.take().is_some() {
                         ui.update_filter(library);
                     }
                 }
@@ -1109,13 +1651,24 @@ fn handle_mouse_action(
         }
         MouseAction::SelectLibrary(idx) => {
             ui.focus = FocusPane::Library;
-            ui.library_state.select(Some(idx));
+            if ui.is_browsing_categories() {
+                ui.category_state.select(Some(idx));
+            } else {
+                ui.library_state.select(Some(idx));
+            }
             ui.dirty = true;
         }
         MouseAction::PlayLibrary(idx) => {
             ui.focus = FocusPane::Library;
-            ui.library_state.select(Some(idx));
-            play_library_row(player, library, ui, idx);
+            if ui.is_browsing_categories() {
+                if let Some((name, _)) = ui.categories.get(idx).cloned() {
+                    ui.category_filter = Some(name);
+                    ui.update_filter(library);
+                }
+            } else {
+                ui.library_state.select(Some(idx));
+                play_library_row(player, library, ui, idx);
+            }
             ui.dirty = true;
         }
         MouseAction::SelectQueue(idx) => {
@@ -1154,7 +1707,16 @@ fn handle_mouse_action(
             ui.dirty = true;
         }
         MouseAction::ScrollLibrary(delta) => {
-            ui.scroll_library(delta);
+            if ui.is_browsing_categories() {
+                let len = ui.categories.len();
+                if len > 0 {
+                    let cur = ui.category_state.selected().unwrap_or(0) as isize;
+                    let next = (cur + delta).clamp(0, len as isize - 1) as usize;
+                    ui.category_state.select(Some(next));
+                }
+            } else {
+                ui.scroll_library(delta);
+            }
             ui.dirty = true;
         }
         MouseAction::ScrollQueue(delta) => {
@@ -1337,6 +1899,38 @@ fn rect_contains(r: ratatui::layout::Rect, col: u16, row: u16) -> bool {
     r.width > 0 && r.height > 0 && col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height
 }
 
+fn apply_eq_band_at_col(
+    band: usize,
+    col: u16,
+    rect: ratatui::layout::Rect,
+    player: &mut Player,
+    ui: &mut UiState,
+    cfg: &mut AppConfig,
+) {
+    if band >= 5 || rect.width == 0 {
+        return;
+    }
+    let clamped_col = col.clamp(rect.x, rect.x + rect.width.saturating_sub(1));
+    let rel = clamped_col.saturating_sub(rect.x) as f32;
+    let gain = if rect.width == 25 {
+        (rel as i8 - 12).clamp(-12, 12)
+    } else if rect.width <= 1 {
+        0
+    } else {
+        let ratio = rel / (rect.width - 1) as f32;
+        ((ratio * 24.0).round() as i8 - 12).clamp(-12, 12)
+    };
+    if ui.eq_bands[band] != gain {
+        ui.eq_bands[band] = gain;
+        ui.eq_preset_idx = EQ_PRESETS.len();
+        cfg.eq_bands = ui.eq_bands;
+        cfg.eq_preset = "Custom".to_string();
+        let _ = player.apply_equalizer(&cfg.eq_bands);
+        let _ = cfg.save(&config::config_path());
+        ui.dirty = true;
+    }
+}
+
 fn main() -> Result<()> {
     // Pure TUI: optional positional paths only, zero CLI flags.
     let initial_paths: Vec<PathBuf> = env::args_os()
@@ -1346,10 +1940,24 @@ fn main() -> Result<()> {
         .collect();
 
     let saved_session = SessionState::load(&config::session_path());
+    let mut app_config = AppConfig::load(&config::config_path());
+    let mut favorites = FavoritesStore::load(&config::favorites_path());
+    let history = HistoryStore::load(&config::history_path());
+    let mut sleep_timer = SleepTimer::Off;
+
     let mut library = Library::default();
     let mut player = Player::new()?;
     let mut guard = TerminalGuard::enter()?;
     let mut ui = UiState::new(0, 0);
+    ui.favorites = favorites.as_set().clone();
+    ui.history = history;
+    ui.eq_bands = app_config.eq_bands;
+    ui.eq_preset_idx = EQ_PRESETS
+        .iter()
+        .position(|(n, _)| *n == app_config.eq_preset)
+        .unwrap_or(0);
+    let _ = player.set_replaygain(app_config.replaygain);
+    let _ = player.apply_equalizer(&app_config.eq_bands);
     if let Some(saved_theme) = Theme::load(&config::theme_path()) {
         ui.theme = saved_theme;
     }
@@ -1383,6 +1991,7 @@ fn main() -> Result<()> {
 
     let mut mouse = MouseState::default();
     let mut overlay_last_click: Option<(usize, Instant)> = None;
+    let mut dragging_eq_band: Option<usize> = None;
     let mut visualizer = Visualizer::new();
     let mut mpris = MprisHandle::start(build_mpris_snapshot(&player, &library, &ui));
 
@@ -1396,6 +2005,38 @@ fn main() -> Result<()> {
                 .terminal_mut()
                 .draw(|frame| ui::render(frame, &mut ui, &player, &library));
             ui.dirty = false;
+
+            if ui.mode == InputMode::TrackInfo
+                && ui.layout.art_rect.width > 0
+                && ui.image_protocol != ui::art::ImageProtocol::HalfBlock
+            {
+                let cover_matches = ui
+                    .info_track_idx
+                    .and_then(|i| library.tracks().get(i))
+                    .and_then(|t| t.cover_art_path.as_ref());
+                if let (Some(cover), Some((cached_p, png))) =
+                    (cover_matches, ui.native_art_cache.as_ref())
+                {
+                    if cover == cached_p {
+                        let needs_draw = ui
+                            .native_art_placed
+                            .as_ref()
+                            .map(|(p, r)| p != cover || *r != ui.layout.art_rect)
+                            .unwrap_or(true);
+                        if needs_draw {
+                            let _ = ui::art::draw_native_image(
+                                &mut std::io::stdout(),
+                                ui.image_protocol,
+                                png,
+                                ui.layout.art_rect,
+                            );
+                            ui.native_art_placed = Some((cover.clone(), ui.layout.art_rect));
+                        }
+                    }
+                }
+            } else if ui.native_art_placed.take().is_some() {
+                let _ = ui::art::clear_native_image(&mut std::io::stdout(), ui.image_protocol);
+            }
         }
 
         let mut state_changed = false;
@@ -1445,7 +2086,8 @@ fn main() -> Result<()> {
                 };
                 match ev {
                 Event::Key(key) => {
-                    let action = map_key_event(key, ui.mode);
+                    let action =
+                        map_key_event_with_overrides(key, ui.mode, &app_config.keybindings);
                     let mutates = action_mutates_player_state(&action);
                     if handle_action(
                         action,
@@ -1456,6 +2098,9 @@ fn main() -> Result<()> {
                         &mut visualizer,
                         &mut active_paths,
                         &mut pending_resume_seek,
+                        &mut app_config,
+                        &mut favorites,
+                        &mut sleep_timer,
                     )? {
                         quit = true;
                         break;
@@ -1477,6 +2122,11 @@ fn main() -> Result<()> {
                             | InputMode::Themes
                             | InputMode::ThemeCustom
                             | InputMode::ThemeHexEdit
+                            | InputMode::TrackInfo
+                            | InputMode::Lyrics
+                            | InputMode::Equalizer
+                            | InputMode::AudioDevices
+                            | InputMode::TagEdit
                             | InputMode::Help
                     ) {
                         match mouse_event.kind {
@@ -1500,7 +2150,30 @@ fn main() -> Result<()> {
                                         _ => InputMode::Normal,
                                     };
                                     overlay_last_click = None;
+                                    dragging_eq_band = None;
                                     ui.dirty = true;
+                                } else if ui.mode == InputMode::Equalizer {
+                                    if let Some(band) = ui
+                                        .layout
+                                        .eq_slider_rects
+                                        .iter()
+                                        .position(|r| r.width > 0 && r.y == row)
+                                    {
+                                        ui.eq_selected_band = band;
+                                        dragging_eq_band = Some(band);
+                                        let sr = ui.layout.eq_slider_rects[band];
+                                        if col >= sr.x && col < sr.x + sr.width {
+                                            apply_eq_band_at_col(
+                                                band,
+                                                col,
+                                                sr,
+                                                &mut player,
+                                                &mut ui,
+                                                &mut app_config,
+                                            );
+                                        }
+                                        ui.dirty = true;
+                                    }
                                 } else if ui.mode == InputMode::Themes
                                     && rect_contains(ui.layout.overlay_list_inner, col, row)
                                 {
@@ -1592,6 +2265,36 @@ fn main() -> Result<()> {
                                             ui.dirty = true;
                                         }
                                     }
+                                } else if ui.mode == InputMode::AudioDevices
+                                    && rect_contains(ui.layout.overlay_list_inner, col, row)
+                                {
+                                    let idx = ui.audio_device_state.offset()
+                                        + (row - ui.layout.overlay_list_inner.y) as usize;
+                                    if idx < ui.audio_devices.len() {
+                                        let now = Instant::now();
+                                        let is_double = overlay_last_click
+                                            .map(|(p, t)| {
+                                                p == idx
+                                                    && now.duration_since(t)
+                                                        <= Duration::from_millis(400)
+                                            })
+                                            .unwrap_or(false);
+                                        overlay_last_click =
+                                            if is_double { None } else { Some((idx, now)) };
+                                        ui.audio_device_state.select(Some(idx));
+                                        if is_double {
+                                            if let Some(dev) = ui.audio_devices.get(idx) {
+                                                let name = dev.name.clone();
+                                                let desc = dev.description.clone();
+                                                if player.set_audio_device(&name).is_ok() {
+                                                    ui.current_audio_device = name;
+                                                    ui.set_status(format!("output: {desc}"));
+                                                }
+                                            }
+                                            ui.mode = InputMode::Normal;
+                                        }
+                                        ui.dirty = true;
+                                    }
                                 } else if ui.mode == InputMode::Playlists
                                     && rect_contains(ui.layout.overlay_list_inner, col, row)
                                 {
@@ -1625,6 +2328,24 @@ fn main() -> Result<()> {
                                     }
                                 }
                             }
+                            MouseEventKind::Drag(MouseButton::Left) => {
+                                if ui.mode == InputMode::Equalizer {
+                                    if let Some(band) = dragging_eq_band {
+                                        let sr = ui.layout.eq_slider_rects[band];
+                                        apply_eq_band_at_col(
+                                            band,
+                                            col,
+                                            sr,
+                                            &mut player,
+                                            &mut ui,
+                                            &mut app_config,
+                                        );
+                                    }
+                                }
+                            }
+                            MouseEventKind::Up(MouseButton::Left) => {
+                                dragging_eq_band = None;
+                            }
                             MouseEventKind::ScrollUp => {
                                 if matches!(ui.mode, InputMode::Browse | InputMode::BrowseSearch) {
                                     ui.scroll_browser(-3);
@@ -1635,6 +2356,28 @@ fn main() -> Result<()> {
                                 } else if ui.mode == InputMode::Themes {
                                     ui.scroll_themes(-3);
                                     preview_selected_theme(&mut ui);
+                                    ui.dirty = true;
+                                } else if ui.mode == InputMode::Lyrics {
+                                    ui.lyrics_scroll = ui.lyrics_scroll.saturating_sub(3);
+                                    ui.dirty = true;
+                                } else if ui.mode == InputMode::AudioDevices {
+                                    let cur = ui.audio_device_state.selected().unwrap_or(0);
+                                    ui.audio_device_state.select(Some(cur.saturating_sub(1)));
+                                    ui.dirty = true;
+                                } else if ui.mode == InputMode::Equalizer {
+                                    let band = ui
+                                        .layout
+                                        .eq_slider_rects
+                                        .iter()
+                                        .position(|r| r.width > 0 && r.y == row)
+                                        .unwrap_or(ui.eq_selected_band);
+                                    ui.eq_selected_band = band;
+                                    ui.eq_bands[band] = (ui.eq_bands[band] + 1).clamp(-12, 12);
+                                    ui.eq_preset_idx = EQ_PRESETS.len();
+                                    app_config.eq_bands = ui.eq_bands;
+                                    app_config.eq_preset = "Custom".to_string();
+                                    let _ = player.apply_equalizer(&app_config.eq_bands);
+                                    let _ = app_config.save(&config::config_path());
                                     ui.dirty = true;
                                 }
                             }
@@ -1648,6 +2391,31 @@ fn main() -> Result<()> {
                                 } else if ui.mode == InputMode::Themes {
                                     ui.scroll_themes(3);
                                     preview_selected_theme(&mut ui);
+                                    ui.dirty = true;
+                                } else if ui.mode == InputMode::Lyrics {
+                                    ui.lyrics_scroll = ui.lyrics_scroll.saturating_add(3);
+                                    ui.dirty = true;
+                                } else if ui.mode == InputMode::AudioDevices {
+                                    let len = ui.audio_devices.len();
+                                    if len > 0 {
+                                        let cur = ui.audio_device_state.selected().unwrap_or(0);
+                                        ui.audio_device_state.select(Some((cur + 1).min(len - 1)));
+                                    }
+                                    ui.dirty = true;
+                                } else if ui.mode == InputMode::Equalizer {
+                                    let band = ui
+                                        .layout
+                                        .eq_slider_rects
+                                        .iter()
+                                        .position(|r| r.width > 0 && r.y == row)
+                                        .unwrap_or(ui.eq_selected_band);
+                                    ui.eq_selected_band = band;
+                                    ui.eq_bands[band] = (ui.eq_bands[band] - 1).clamp(-12, 12);
+                                    ui.eq_preset_idx = EQ_PRESETS.len();
+                                    app_config.eq_bands = ui.eq_bands;
+                                    app_config.eq_preset = "Custom".to_string();
+                                    let _ = player.apply_equalizer(&app_config.eq_bands);
+                                    let _ = app_config.save(&config::config_path());
                                     ui.dirty = true;
                                 }
                             }
@@ -1751,11 +2519,16 @@ fn main() -> Result<()> {
                         ui.mode = InputMode::Help;
                         ui.dirty = true;
                     } else {
+                        let (lib_offset, lib_len) = if ui.is_browsing_categories() {
+                            (ui.category_state.offset(), ui.categories.len())
+                        } else {
+                            (ui.library_state.offset(), ui.filtered_library.len())
+                        };
                         let action = mouse.handle_mouse_event(
                             mouse_event,
                             &ui.layout,
-                            ui.library_state.offset(),
-                            ui.filtered_library.len(),
+                            lib_offset,
+                            lib_len,
                             ui.queue_state.offset(),
                             player.queue().len(),
                             ui.mode,
@@ -1775,6 +2548,7 @@ fn main() -> Result<()> {
                     }
                 }
                 Event::Resize(_, _) => {
+                    ui.native_art_placed = None;
                     ui.dirty = true;
                 }
                 _ => {}
@@ -1797,13 +2571,24 @@ fn main() -> Result<()> {
                                 mpris.emit_seeked(seek_to);
                             }
                         }
+                        ui.ab_loop = player.ab_loop();
+                        notify_and_record_current(&player, &library, &mut ui, &app_config);
                         ui.clear_status();
                         ui.dirty = true;
                         state_changed = true;
                     }
                     PlayerEvent::TrackAdvanced(_) => {
+                        if matches!(sleep_timer, SleepTimer::EndOfTrack) {
+                            sleep_timer = SleepTimer::Off;
+                            ui.sleep_timer_label = None;
+                            let _ = player.pause();
+                            ui.set_status("sleep timer paused playback");
+                        } else {
+                            notify_and_record_current(&player, &library, &mut ui, &app_config);
+                            ui.clear_status();
+                        }
+                        ui.ab_loop = player.ab_loop();
                         save_session(&player, &active_paths, ui.visualizer_fps);
-                        ui.clear_status();
                         ui.dirty = true;
                         state_changed = true;
                     }
@@ -1844,10 +2629,41 @@ fn main() -> Result<()> {
 
         if last_tick.elapsed() >= Duration::from_millis(250) {
             last_tick = Instant::now();
+            if let SleepTimer::Until(deadline, _) = sleep_timer {
+                if Instant::now() >= deadline {
+                    sleep_timer = SleepTimer::Off;
+                    ui.sleep_timer_label = None;
+                    let _ = player.pause();
+                    ui.set_status("sleep timer paused playback");
+                    ui.dirty = true;
+                    state_changed = true;
+                } else {
+                    let next_label = sleep_timer.label();
+                    if ui.sleep_timer_label != next_label {
+                        ui.sleep_timer_label = next_label;
+                        ui.dirty = true;
+                    }
+                }
+            }
             if player.status() == PlaybackStatus::Playing {
                 player.refresh_timing();
+                if app_config.crossfade_secs > 0 {
+                    let fade = app_config.crossfade_secs as f64;
+                    let pos = player.position();
+                    let dur = effective_duration(&player, &library);
+                    let mult = if pos < 1.5 {
+                        (pos / 1.5).clamp(0.05, 1.0)
+                    } else if dur > fade && dur - pos < fade {
+                        ((dur - pos) / fade).clamp(0.05, 1.0)
+                    } else {
+                        1.0
+                    };
+                    player.set_volume_multiplier(mult);
+                }
                 ui.dirty = true;
                 state_changed = true;
+            } else {
+                player.set_volume_multiplier(1.0);
             }
         }
 
@@ -1860,6 +2676,9 @@ fn main() -> Result<()> {
         }
     }
 
+    if ui.native_art_placed.take().is_some() {
+        let _ = ui::art::clear_native_image(&mut std::io::stdout(), ui.image_protocol);
+    }
     save_session(&player, &active_paths, ui.visualizer_fps);
     Ok(())
 }

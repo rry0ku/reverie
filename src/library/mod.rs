@@ -1,5 +1,6 @@
 //! Recursive library scanning, metadata extraction, and JSON index caching.
 
+pub mod lyrics;
 pub mod metadata;
 pub mod search;
 
@@ -11,10 +12,11 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
-pub use metadata::{Track, extract_metadata, file_stat, path_to_file_url};
+pub use lyrics::{Lyrics, load_lyrics};
+pub use metadata::{Track, extract_metadata, file_stat, path_to_file_url, write_track_tags};
 pub use search::fuzzy_search_tracks;
 
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 4;
 
 const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "flac", "ogg", "oga", "opus", "m4a", "m4b", "aac", "wav", "aiff", "aif", "wma", "wv",

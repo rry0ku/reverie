@@ -23,6 +23,12 @@ pub struct Track {
     pub mtime_secs: u64,
     pub file_size: u64,
     pub cover_art_path: Option<PathBuf>,
+    #[serde(default)]
+    pub bitrate_kbps: Option<u32>,
+    #[serde(default)]
+    pub sample_rate_hz: Option<u32>,
+    #[serde(default)]
+    pub channels: Option<u8>,
 }
 
 impl Track {
@@ -252,12 +258,30 @@ fn is_version_modifier(rhs: &str) -> bool {
     })
 }
 
-/// Cleans YouTube IDs and splits `"Artist - Title"` patterns into `(title, artist)`.
+fn canonical_artist_key(s: &str) -> String {
+    s.trim()
+        .trim_start_matches('@')
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Cleans trailing YouTube IDs and strips a redundant artist prefix only when it matches
+/// the file's real artist tag. Never fabricates an artist when `raw_artist` is missing.
 pub fn normalize_title_and_artist(
     raw_title: &str,
     raw_artist: Option<String>,
 ) -> (String, Option<String>) {
     let cleaned = strip_youtube_id(raw_title).trim();
+    let artist = raw_artist
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty());
+
+    let Some(tag_artist) = artist else {
+        return (cleaned.to_string(), None);
+    };
+
     let mut earliest: Option<(usize, &str)> = None;
     for sep in [" - ", " – ", " — "] {
         if let Some(pos) = cleaned.find(sep) {
@@ -270,15 +294,16 @@ pub fn normalize_title_and_artist(
     if let Some((pos, sep)) = earliest {
         let lhs = cleaned[..pos].trim();
         let rhs = cleaned[pos + sep.len()..].trim();
-        if !lhs.is_empty() && !rhs.is_empty() && !is_version_modifier(rhs) {
-            return (rhs.to_string(), Some(lhs.to_string()));
+        if !lhs.is_empty()
+            && !rhs.is_empty()
+            && !is_version_modifier(rhs)
+            && canonical_artist_key(lhs) == canonical_artist_key(&tag_artist)
+        {
+            return (rhs.to_string(), Some(tag_artist));
         }
     }
 
-    let artist = raw_artist
-        .map(|a| a.trim().to_string())
-        .filter(|a| !a.is_empty());
-    (cleaned.to_string(), artist)
+    (cleaned.to_string(), Some(tag_artist))
 }
 
 /// Extracts metadata and optional embedded cover art from `path`.
@@ -300,10 +325,17 @@ pub fn extract_metadata(path: &Path, cover_dir: &Path) -> Track {
         mtime_secs,
         file_size,
         cover_art_path: None,
+        bitrate_kbps: None,
+        sample_rate_hz: None,
+        channels: None,
     };
 
     if let Ok(tagged_file) = lofty::read_from_path(path) {
-        track.duration_ms = tagged_file.properties().duration().as_millis() as u64;
+        let props = tagged_file.properties();
+        track.duration_ms = props.duration().as_millis() as u64;
+        track.bitrate_kbps = props.audio_bitrate();
+        track.sample_rate_hz = props.sample_rate();
+        track.channels = props.channels();
 
         if let Some(tag) = tagged_file.primary_tag().or_else(|| tagged_file.first_tag()) {
             if let Some(title) = non_empty(tag.title()) {
@@ -326,6 +358,52 @@ pub fn extract_metadata(path: &Path, cover_dir: &Path) -> Track {
     track.title = title;
     track.artist = artist;
     track
+}
+
+/// Writes updated tag fields directly to the audio file via `lofty`.
+pub fn write_track_tags(
+    path: &Path,
+    title: &str,
+    artist: Option<&str>,
+    album: Option<&str>,
+    genre: Option<&str>,
+    track_number: Option<u32>,
+) -> anyhow::Result<()> {
+    let mut tagged_file = lofty::read_from_path(path)
+        .map_err(|err| anyhow::anyhow!("failed to read tags from '{}': {err}", path.display()))?;
+    if tagged_file.primary_tag().is_none() {
+        let tag_type = tagged_file.primary_tag_type();
+        tagged_file.insert_tag(lofty::tag::Tag::new(tag_type));
+    }
+    let Some(tag) = tagged_file.primary_tag_mut() else {
+        anyhow::bail!("file format does not support editable tags");
+    };
+
+    let clean_title = title.trim();
+    if !clean_title.is_empty() {
+        tag.set_title(clean_title.to_string());
+    }
+    match artist.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(a) => tag.set_artist(a.to_string()),
+        None => tag.remove_artist(),
+    }
+    match album.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(a) => tag.set_album(a.to_string()),
+        None => tag.remove_album(),
+    }
+    match genre.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(g) => tag.set_genre(g.to_string()),
+        None => tag.remove_genre(),
+    }
+    match track_number {
+        Some(n) => tag.set_track(n),
+        None => tag.remove_track(),
+    }
+
+    tagged_file
+        .save_to_path(path, lofty::config::WriteOptions::default())
+        .map_err(|err| anyhow::anyhow!("failed to save tags to '{}': {err}", path.display()))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -404,24 +482,28 @@ mod tests {
     #[test]
     fn normalize_title_and_artist_splits_and_guards_modifiers() {
         assert_eq!(
+            normalize_title_and_artist("Djo - End of Beginning (live at Laneway 2025)", None),
+            (
+                "Djo - End of Beginning (live at Laneway 2025)".to_string(),
+                None
+            )
+        );
+        assert_eq!(
             normalize_title_and_artist(
                 "Capital Cities - Safe and Sound (slowed + reverb)",
                 Some("ashk".to_string())
             ),
             (
-                "Safe and Sound (slowed + reverb)".to_string(),
-                Some("Capital Cities".to_string())
+                "Capital Cities - Safe and Sound (slowed + reverb)".to_string(),
+                Some("ashk".to_string())
             )
         );
         assert_eq!(
             normalize_title_and_artist(
-                "Kaleo – Way Down We Go [Slowed + Reverb]",
-                Some("Delva".to_string())
+                "LAKEY INSPIRED - Better Days",
+                Some("@LAKEYINSPIRED".to_string())
             ),
-            (
-                "Way Down We Go [Slowed + Reverb]".to_string(),
-                Some("Kaleo".to_string())
-            )
+            ("Better Days".to_string(), Some("@LAKEYINSPIRED".to_string()))
         );
         assert_eq!(
             normalize_title_and_artist("EsDeeKid - Century", Some("EsDeeKid".to_string())),

@@ -13,6 +13,54 @@ use libmpv2::mpv_end_file_reason;
 pub use queue::{Queue, RepeatMode};
 pub use visualizer::Visualizer;
 
+use crate::config::settings::ReplayGainMode;
+
+pub const EQ_FREQS: [&str; 5] = ["60Hz", "230Hz", "910Hz", "3.6kHz", "14kHz"];
+
+pub const EQ_PRESETS: &[(&str, [i8; 5])] = &[
+    ("Flat", [0, 0, 0, 0, 0]),
+    ("Bass Boost", [6, 4, 0, 0, 1]),
+    ("Treble", [0, 0, 1, 4, 6]),
+    ("Vocal", [-2, 1, 4, 3, -1]),
+    ("Warm", [3, 2, 0, -1, -2]),
+    ("Electronic", [5, 3, 0, 3, 5]),
+    ("Rock", [4, 2, -1, 2, 4]),
+    ("Acoustic", [2, 1, 2, 3, 2]),
+];
+
+/// An audio output device reported by libmpv.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioDevice {
+    pub name: String,
+    pub description: String,
+}
+
+/// Active A–B loop markers in seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum AbLoopState {
+    #[default]
+    Off,
+    PointA(f64),
+    Active(f64, f64),
+}
+
+/// Formats a 5-band equalizer into an mpv `lavfi` filter string.
+pub fn format_eq_filter(bands: &[i8; 5]) -> String {
+    if bands.iter().all(|&b| b == 0) {
+        return String::new();
+    }
+    const FREQS_HZ: [u32; 5] = [60, 230, 910, 3600, 14000];
+    let parts: Vec<String> = bands
+        .iter()
+        .zip(FREQS_HZ.iter())
+        .map(|(&g, &f)| {
+            let clamped = g.clamp(-12, 12);
+            format!("equalizer=f={f}:width_type=o:width=1.5:g={clamped}")
+        })
+        .collect();
+    format!("lavfi=[{}]", parts.join(","))
+}
+
 /// Current transport state of the player.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackStatus {
@@ -48,6 +96,9 @@ pub struct Player {
     rate: f64,
     position: f64,
     duration: f64,
+    muted: bool,
+    volume_multiplier: f64,
+    ab_loop: AbLoopState,
 }
 
 impl Player {
@@ -72,6 +123,9 @@ impl Player {
             rate: 1.0,
             position: 0.0,
             duration: 0.0,
+            muted: false,
+            volume_multiplier: 1.0,
+            ab_loop: AbLoopState::Off,
         })
     }
 
@@ -106,6 +160,7 @@ impl Player {
         self.has_prefetched_next = false;
         self.position = 0.0;
         self.duration = 0.0;
+        self.clear_ab_loop();
         Ok(true)
     }
 
@@ -264,11 +319,140 @@ impl Player {
             bail!("volume must be finite");
         }
         let clamped = volume.clamp(MIN_VOLUME, MAX_VOLUME);
+        let effective = (clamped * self.volume_multiplier).clamp(MIN_VOLUME, MAX_VOLUME);
         self.mpv
-            .set_property("volume", clamped)
+            .set_property("volume", effective)
             .map_err(|err| anyhow::anyhow!("failed to set volume to {clamped}: {err}"))?;
         self.volume = clamped;
         Ok(clamped)
+    }
+
+    pub fn set_volume_multiplier(&mut self, mult: f64) {
+        let clamped = if mult.is_finite() {
+            mult.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if (self.volume_multiplier - clamped).abs() < 0.005 {
+            return;
+        }
+        self.volume_multiplier = clamped;
+        let effective = (self.volume * clamped).clamp(MIN_VOLUME, MAX_VOLUME);
+        let _ = self.mpv.set_property("volume", effective);
+    }
+
+    #[allow(dead_code)]
+    pub fn is_muted(&self) -> bool {
+        self.muted
+    }
+
+    pub fn toggle_mute(&mut self) -> Result<bool> {
+        let next = !self.muted;
+        self.mpv
+            .set_property("mute", next)
+            .map_err(|err| anyhow::anyhow!("failed to toggle mute: {err}"))?;
+        self.muted = next;
+        Ok(next)
+    }
+
+    pub fn set_replaygain(&mut self, mode: ReplayGainMode) -> Result<()> {
+        self.mpv
+            .set_property("replaygain", mode.as_mpv_str())
+            .map_err(|err| anyhow::anyhow!("failed to set replaygain: {err}"))?;
+        Ok(())
+    }
+
+    pub fn apply_equalizer(&mut self, bands: &[i8; 5]) -> Result<()> {
+        let filter = format_eq_filter(bands);
+        self.mpv
+            .set_property("af", filter.as_str())
+            .map_err(|err| anyhow::anyhow!("failed to apply equalizer: {err}"))?;
+        Ok(())
+    }
+
+    pub fn list_audio_devices(&self) -> Vec<AudioDevice> {
+        let Ok(raw) = self.mpv.get_property::<String>("audio-device-list") else {
+            return vec![AudioDevice {
+                name: "auto".to_string(),
+                description: "Autoselect device".to_string(),
+            }];
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return vec![AudioDevice {
+                name: "auto".to_string(),
+                description: "Autoselect device".to_string(),
+            }];
+        };
+        let Some(arr) = val.as_array() else {
+            return Vec::new();
+        };
+        arr.iter()
+            .filter_map(|item| {
+                let name = item.get("name")?.as_str()?.to_string();
+                let desc = item
+                    .get("description")
+                    .and_then(|d| d.as_str())
+                    .unwrap_or(&name)
+                    .to_string();
+                Some(AudioDevice {
+                    name,
+                    description: desc,
+                })
+            })
+            .collect()
+    }
+
+    pub fn current_audio_device(&self) -> String {
+        self.mpv
+            .get_property::<String>("audio-device")
+            .unwrap_or_else(|_| "auto".to_string())
+    }
+
+    pub fn set_audio_device(&mut self, name: &str) -> Result<()> {
+        self.mpv
+            .set_property("audio-device", name)
+            .map_err(|err| anyhow::anyhow!("failed to set audio device '{name}': {err}"))?;
+        Ok(())
+    }
+
+    pub fn ab_loop(&self) -> AbLoopState {
+        self.ab_loop
+    }
+
+    pub fn clear_ab_loop(&mut self) {
+        let _ = self.mpv.set_property("ab-loop-a", "no");
+        let _ = self.mpv.set_property("ab-loop-b", "no");
+        self.ab_loop = AbLoopState::Off;
+    }
+
+    pub fn cycle_ab_loop(&mut self) -> Result<AbLoopState> {
+        if self.status == PlaybackStatus::Stopped {
+            self.clear_ab_loop();
+            return Ok(AbLoopState::Off);
+        }
+        self.refresh_timing();
+        let next = match self.ab_loop {
+            AbLoopState::Off => {
+                let a = self.position.max(0.0);
+                self.mpv
+                    .set_property("ab-loop-a", a)
+                    .map_err(|err| anyhow::anyhow!("failed to set loop A: {err}"))?;
+                AbLoopState::PointA(a)
+            }
+            AbLoopState::PointA(a) => {
+                let b = self.position.max(a + 0.5);
+                self.mpv
+                    .set_property("ab-loop-b", b)
+                    .map_err(|err| anyhow::anyhow!("failed to set loop B: {err}"))?;
+                AbLoopState::Active(a, b)
+            }
+            AbLoopState::Active(_, _) => {
+                self.clear_ab_loop();
+                AbLoopState::Off
+            }
+        };
+        self.ab_loop = next;
+        Ok(next)
     }
 
     pub fn adjust_volume(&mut self, delta: f64) -> Result<f64> {
@@ -396,6 +580,7 @@ impl Player {
                             if let Some(next) = self.queue.next_track(true).map(Path::to_path_buf) {
                                 self.position = 0.0;
                                 self.duration = 0.0;
+                                self.clear_ab_loop();
                                 return Ok(Some(PlayerEvent::TrackAdvanced(next)));
                             }
                         } else if let Some(next) = self.queue.next_track(true).map(Path::to_path_buf) {
@@ -480,6 +665,27 @@ mod tests {
         player.seek_absolute(30.0)?;
         player.seek_relative(10.0)?;
         assert_eq!(player.position(), 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn mute_replaygain_and_eq_filter_work() -> Result<()> {
+        let mut player = Player::new()?;
+        assert!(!player.is_muted());
+        assert!(player.toggle_mute()?);
+        assert!(player.is_muted());
+        assert!(!player.toggle_mute()?);
+        assert!(!player.is_muted());
+
+        player.set_replaygain(ReplayGainMode::Track)?;
+        player.set_replaygain(ReplayGainMode::Off)?;
+
+        assert_eq!(format_eq_filter(&[0, 0, 0, 0, 0]), "");
+        let eq = format_eq_filter(&[6, 0, -2, 0, 4]);
+        assert!(eq.starts_with("lavfi=["));
+        assert!(eq.contains("equalizer=f=60:width_type=o:width=1.5:g=6"));
+        player.apply_equalizer(&[0, 0, 0, 0, 0])?;
+        assert_eq!(player.ab_loop(), AbLoopState::Off);
         Ok(())
     }
 }

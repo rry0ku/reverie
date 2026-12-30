@@ -10,14 +10,16 @@ Music for the terminal. Fast, local, Linux-only.
 - Play any local audio format supported by `mpv`/FFmpeg (`vo=null`, `audio-display=no`)
 - Recursive library scanning with smart song/artist categorization (strips trailing YouTube IDs and splits `Artist - Title` patterns) and an atomic JSON metadata cache
 - Columnar track table (`# · title · artist · time`) with a collapsible queue drawer
+- Library views: All (`1`), Artists (`2`), Albums (`3`), Genres (`4`), Favorites (`5`), and Play History (`6`)
+- Sort by artist, title, album, duration, date added, or filename (`S`), plus live rescan (`R`)
+- Favorites (`f` with subtle `♥` indicator), inline tag editor (`E` via `lofty`), and track info popup (`i`) with terminal half-block (`▀`) album art
+- Offline synced `.lrc` / embedded lyrics viewer (`L`)
+- Audio controls: mute (`m`), Play Next (`A`), clear queue (`C`), A–B loop (`b`), sleep timer (`T`), crossfade (`F`), ReplayGain (`y`), 5-band equalizer (`e`), and audio output device switcher (`D`)
 - Toggleable PipeWire / PulseAudio FFT visualizer (`30` / `45` / `60` FPS, zero CPU when toggled off)
 - 24 customizable themes with live preview, per-slot hue/lightness sliders, and `#RRGGBB` hex editor
-- Embedded cover art extraction and caching for MPRIS2 clients
-- Gapless playback synced to queue changes
-- Queue management: add, remove, keyboard reorder, and drag-to-reorder
-- Shuffle and repeat modes (`off` / `one` / `all`)
-- Fuzzy search across title, artist, album, and filename
-- Saved playlists: create, overwrite, load, and delete (synced with MPRIS2)
+- Saved playlists with M3U / M3U8 import (`i`) & export (`e`), synced with MPRIS2
+- Optional desktop notifications (`N` via `notify-send` with cover art)
+- Custom normal-mode keybindings in `$XDG_CONFIG_HOME/reverie/config.json`
 - Session resume: restores last track, position, volume, rate, shuffle, and repeat
 - Full keyboard and mouse support with hover highlights, clickable header bar, and drag bars
 - MPRIS2 D-Bus integration (`org.mpris.MediaPlayer2.reverie`) with `MediaPlayer2`, `Player`, `TrackList`, and `Playlists` (gracefully disabled when D-Bus is unavailable)
@@ -85,11 +87,21 @@ reverie ~/Music
 | `+` / `-` | Volume up / down |
 | `[` / `]` | Playback rate down / up |
 | `s` / `r` | Toggle shuffle / cycle repeat (`off` → `all` → `one`) |
-| `a` / `d` | Add to queue / remove from queue |
+| `a` / `A` / `d` / `C` | Add to queue / play next / remove / clear queue |
 | `J` / `K` | Reorder queue item down / up |
+| `1`–`6` | Views: all / artists / albums / genres / favorites / history |
+| `Backspace` | Back from artist / album / genre category |
+| `S` / `R` | Cycle sort order / rescan library |
+| `f` | Toggle favorite (`♥`) |
+| `i` / `E` | Track info (with cover art) / edit tags |
+| `L` | Toggle synced `.lrc` / embedded lyrics |
+| `m` / `b` | Toggle mute / cycle A–B loop |
+| `e` / `D` | 5-band equalizer / audio output switcher |
+| `T` / `F` / `y` | Cycle sleep timer / crossfade / ReplayGain |
+| `N` | Toggle desktop notifications |
 | `/` | Fuzzy search library (`Esc` closes, typed keys go to search box) |
 | `o` | Open built-in folder browser (`/` to fuzzy search folders) |
-| `P` | Open playlists overlay (`Enter` load, `c` new, `w` overwrite, `d` delete) |
+| `P` | Open playlists overlay (`Enter` load, `c` new, `w` save, `d` del, `i` import M3U, `e` export M3U8) |
 | `t` | Open themes menu (24 presets with live preview + `c` customizer/hex editor) |
 | `H` | Return to the *reverie* home screen |
 | `?` | Toggle help overlay |
@@ -124,20 +136,23 @@ If a D-Bus session bus is unavailable, `reverie` continues running normally with
 
 ## Data & Cache Paths
 
+- Config & keybindings: `$XDG_CONFIG_HOME/reverie/config.json`
 - Theme config: `$XDG_CONFIG_HOME/reverie/theme.json`
 - Library index cache: `$XDG_CACHE_HOME/reverie/library_index.json`
 - Extracted cover art: `$XDG_CACHE_HOME/reverie/covers/`
-- Saved playlists: `$XDG_DATA_HOME/reverie/playlists/*.json`
+- Saved playlists & M3U8 exports: `$XDG_DATA_HOME/reverie/playlists/`
+- Favorites: `$XDG_DATA_HOME/reverie/favorites.json`
+- Play history: `$XDG_DATA_HOME/reverie/history.json`
 - Last session state: `$XDG_DATA_HOME/reverie/session.json`
 
 ## Architecture
 
-- `src/player/` — `libmpv2` backend, gapless prefetch, queue, shuffle, repeat, and FFT visualizer
-- `src/library/` — recursive scanner, `lofty` metadata/cover extraction, title/artist normalization, JSON cache, fuzzy search
-- `src/ui/` — `ratatui` layout, overlays, customizable themes, and panic-safe `TerminalGuard`
-- `src/input/` — keyboard mode mapping and mouse hit-testing/drag state machine
+- `src/player/` — `libmpv2` backend, EQ, ReplayGain, audio devices, A–B loop, gapless queue, and FFT visualizer
+- `src/library/` — recursive scanner, `lofty` metadata/cover extraction & tag editing, title/artist normalization, `.lrc` lyrics loader, JSON cache, fuzzy search
+- `src/ui/` — `ratatui` layout, half-block cover art (`art.rs`), overlays, customizable themes, and panic-safe `TerminalGuard`
+- `src/input/` — keyboard mode mapping (with custom overrides) and mouse hit-testing/drag state machine
 - `src/mpris/` — `mpris-server` D-Bus adapter on a background Tokio thread
-- `src/config/` — XDG paths, playlist persistence, and session resume
+- `src/config/` — XDG paths, `config.json`, favorites, history, playlists (JSON/M3U8), and session resume
 
 ## Tests
 
