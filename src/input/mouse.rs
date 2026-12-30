@@ -335,6 +335,7 @@ mod tests {
             eq_slider_rects: [Rect::default(); 5],
             library_list_inner: Rect::new(1, 1, 40, 10),
             queue_list_inner: Rect::new(43, 1, 30, 10),
+            lyrics_pane_rect: Rect::default(),
             progress_bar: Rect::new(7, 13, 61, 1),
             volume_bar: Rect::new(60, 12, 9, 1),
             btn_prev: Rect::new(30, 12, 3, 1),

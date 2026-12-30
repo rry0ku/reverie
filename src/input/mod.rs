@@ -89,6 +89,8 @@ pub enum Action {
     BrowseSearchConfirm,
     OpenThemes,
     ThemeApply,
+    ThemePrevCategory,
+    ThemeNextCategory,
     ThemeCustomize,
     ThemeHueLeft,
     ThemeHueRight,
@@ -263,6 +265,10 @@ pub fn map_key_event_with_overrides(
             KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter => {
                 Action::CloseOverlay
             }
+            KeyCode::Char('j') | KeyCode::Down => Action::MoveDown,
+            KeyCode::Char('k') | KeyCode::Up => Action::MoveUp,
+            KeyCode::PageDown => Action::PageDown,
+            KeyCode::PageUp => Action::PageUp,
             _ => Action::None,
         },
         InputMode::Playlists => match key.code {
@@ -329,6 +335,8 @@ pub fn map_key_event_with_overrides(
             KeyCode::PageUp => Action::PageUp,
             KeyCode::Char('g') | KeyCode::Home => Action::GoTop,
             KeyCode::Char('G') | KeyCode::End => Action::GoBottom,
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::BackTab => Action::ThemePrevCategory,
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => Action::ThemeNextCategory,
             KeyCode::Enter => Action::ThemeApply,
             KeyCode::Char('c') => Action::ThemeCustomize,
             _ => Action::None,

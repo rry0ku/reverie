@@ -13,8 +13,18 @@ use std::time::{Duration, Instant};
 
 struct BgScan {
     started_empty: bool,
+    silent: bool,
     cancel: Arc<AtomicBool>,
     rx: std::sync::mpsc::Receiver<Result<Library>>,
+}
+
+fn spawn_fingerprint_check(paths: &[PathBuf]) -> std::sync::mpsc::Receiver<u64> {
+    let roots = paths.to_vec();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(Library::fingerprint_paths(&roots));
+    });
+    rx
 }
 
 use anyhow::Result;
@@ -40,7 +50,7 @@ use crate::player::{
 };
 use crate::ui::{
     BrowserEntryKind, ControlId, FocusPane, HomeItem, LibraryView, PaletteAction, Screen,
-    TerminalGuard, Theme, UiState, format_hex, parse_hex,
+    TerminalGuard, Theme, ThemeCategory, UiState, format_hex, parse_hex,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -106,7 +116,9 @@ fn notify_and_record_current(
     if let Some(track) = library.get_by_path(path) {
         send_track_notification(track, cfg.notifications);
     }
-    if ui.mode == InputMode::Lyrics || (ui.zen_mode && ui.zen_show_lyrics && !ui.zen_menu_open) {
+    if (!ui.zen_mode && ui.show_lyrics)
+        || (ui.zen_mode && ui.zen_show_lyrics && !ui.zen_menu_open)
+    {
         ui.lyrics = load_lyrics(path).or_else(|| {
             if ui.online_lyrics {
                 load_cached_lyrics(&config::lyrics_cache_dir(), path, ui.lyrics_provider)
@@ -194,7 +206,7 @@ fn maybe_request_online_lyrics(
     force: bool,
 ) {
     if !ui.online_lyrics
-        || !(ui.mode == InputMode::Lyrics
+        || !((!ui.zen_mode && ui.show_lyrics)
             || (ui.zen_mode && ui.zen_show_lyrics && !ui.zen_menu_open))
     {
         return;
@@ -205,7 +217,7 @@ fn maybe_request_online_lyrics(
     let Some(path) = player.queue().current_path() else {
         return;
     };
-    let (title, artist, album, duration_secs) = if let Some(track) = library.get_by_path(path) {
+    let (title, artist, album, mut duration_secs) = if let Some(track) = library.get_by_path(path) {
         (
             track.title.clone(),
             track.artist.clone().unwrap_or_default(),
@@ -220,6 +232,12 @@ fn maybe_request_online_lyrics(
             .to_string();
         (stem, String::new(), String::new(), 0)
     };
+    if duration_secs == 0 {
+        let eff = effective_duration(player, library);
+        if eff > 0.0 {
+            duration_secs = eff.round() as u64;
+        }
+    }
     let query = LyricsQuery {
         track_path: path.to_path_buf(),
         title,
@@ -380,6 +398,8 @@ fn action_mutates_player_state(action: &Action) -> bool {
             | Action::TagChar(_)
             | Action::TagBackspace
             | Action::ThemeApply
+            | Action::ThemePrevCategory
+            | Action::ThemeNextCategory
             | Action::ThemeCustomize
             | Action::ThemeHueLeft
             | Action::ThemeHueRight
@@ -560,6 +580,7 @@ fn load_paths_into_app(
     );
     *bg_scan_rx = Some(BgScan {
         started_empty,
+        silent: false,
         cancel,
         rx,
     });
@@ -701,10 +722,16 @@ fn play_library_row(player: &mut Player, library: &Library, ui: &mut UiState, ro
 
 fn open_themes_menu(ui: &mut UiState) {
     ui.theme_before_menu = Some(ui.theme.clone());
+    ui.theme_category = ThemeCategory::All;
+    ui.update_theme_filter();
     let active_idx = ui
-        .theme_presets
+        .theme_filtered
         .iter()
-        .position(|p| p.name == ui.theme.name)
+        .position(|&idx| {
+            ui.theme_presets
+                .get(idx)
+                .is_some_and(|p| p.name == ui.theme.name)
+        })
         .unwrap_or(0);
     ui.theme_state.select(Some(active_idx));
     ui.mode = InputMode::Themes;
@@ -712,7 +739,11 @@ fn open_themes_menu(ui: &mut UiState) {
 }
 
 fn preview_selected_theme(ui: &mut UiState) {
-    if let Some(idx) = ui.theme_state.selected() {
+    if let Some(idx) = ui
+        .theme_state
+        .selected()
+        .and_then(|pos| ui.theme_filtered.get(pos).copied())
+    {
         if let Some(preset) = ui.theme_presets.get(idx) {
             ui.theme = preset.clone();
         }
@@ -840,6 +871,7 @@ fn handle_action(
                 ui.dirty = true;
             }
             Action::ToggleHelp => {
+                ui.help_scroll = 0;
                 ui.mode = InputMode::Help;
                 ui.dirty = true;
             }
@@ -864,6 +896,7 @@ fn handle_action(
                     let cur = ui.palette_state.selected().unwrap_or(0);
                     ui.palette_state.select(Some(cur.saturating_sub(1)));
                 }
+                InputMode::Help => ui.help_scroll = ui.help_scroll.saturating_sub(1),
                 InputMode::Lyrics => ui.lyrics_scroll = ui.lyrics_scroll.saturating_sub(1),
                 InputMode::AudioDevices => {
                     let len = ui.audio_devices.len();
@@ -909,6 +942,7 @@ fn handle_action(
                         ui.palette_state.select(Some((cur + 1).min(len - 1)));
                     }
                 }
+                InputMode::Help => ui.help_scroll = ui.help_scroll.saturating_add(1),
                 InputMode::Lyrics => ui.lyrics_scroll = ui.lyrics_scroll.saturating_add(1),
                 InputMode::AudioDevices => {
                     let len = ui.audio_devices.len();
@@ -1213,6 +1247,7 @@ fn handle_action(
                 );
                 *bg_scan_rx = Some(BgScan {
                     started_empty: library.is_empty(),
+                    silent: false,
                     cancel,
                     rx,
                 });
@@ -1460,15 +1495,17 @@ fn handle_action(
                         ui.zen_menu_open = true;
                     }
                 }
-            } else if ui.mode == InputMode::Lyrics {
-                ui.mode = InputMode::Normal;
-            } else if let Some(path) = player.queue().current_path() {
-                ui.lyrics = load_local_or_cached_lyrics(path, ui);
-                ui.lyrics_scroll = 0;
-                ui.lyrics_loading = false;
-                ui.mode = InputMode::Lyrics;
             } else {
-                ui.set_status("nothing playing");
+                ui.show_lyrics = !ui.show_lyrics;
+                if ui.show_lyrics {
+                    if let Some(path) = player.queue().current_path() {
+                        ui.lyrics = load_local_or_cached_lyrics(path, ui);
+                        ui.lyrics_scroll = 0;
+                        ui.lyrics_loading = false;
+                    }
+                } else {
+                    ui.lyrics_loading = false;
+                }
             }
             ui.dirty = true;
         }
@@ -1478,25 +1515,22 @@ fn handle_action(
                     ui.zen_show_lyrics = true;
                     ui.show_visualizer = true;
                     if let Some(path) = player.queue().current_path() {
-                        ui.lyrics = load_lyrics(path);
+                        ui.lyrics = load_local_or_cached_lyrics(path, ui);
                         ui.lyrics_scroll = 0;
-                        if ui.lyrics.is_none() && ui.online_lyrics {
-                            ui.lyrics_force_fetch = true;
-                        }
                     }
                 } else {
                     ui.show_visualizer = false;
                 }
                 sync_visualizer(visualizer, ui);
-            } else if let Some(path) = player.queue().current_path() {
-                ui.show_visualizer = true;
-                ui.lyrics = load_lyrics(path);
-                ui.lyrics_scroll = 0;
-                ui.lyrics_loading = false;
-                ui.mode = InputMode::Lyrics;
-                sync_visualizer(visualizer, ui);
             } else {
-                ui.set_status("nothing playing");
+                ui.show_lyrics = true;
+                ui.show_visualizer = true;
+                if let Some(path) = player.queue().current_path() {
+                    ui.lyrics = load_local_or_cached_lyrics(path, ui);
+                    ui.lyrics_scroll = 0;
+                    ui.lyrics_loading = false;
+                }
+                sync_visualizer(visualizer, ui);
             }
             ui.dirty = true;
         }
@@ -1844,8 +1878,17 @@ fn handle_action(
             ui.dirty = true;
         }
         Action::OpenSearch => {
+            if ui.zen_mode {
+                ui.zen_mode = false;
+                ui.zen_menu_open = false;
+            }
+            if ui.is_browsing_categories() {
+                ui.library_view = LibraryView::All;
+                ui.update_filter(library);
+            }
             ui.focus = FocusPane::Library;
             ui.mode = InputMode::Search;
+            ui.watch_check_now = true;
             ui.clear_status();
             ui.dirty = true;
         }
@@ -1865,6 +1908,20 @@ fn handle_action(
             let name = ui.theme.name.clone();
             ui.set_status(format!("theme: {name}"));
             ui.mode = InputMode::Normal;
+            ui.dirty = true;
+        }
+        Action::ThemePrevCategory => {
+            ui.theme_category = ui.theme_category.prev();
+            ui.update_theme_filter();
+            ui.theme_state.select((!ui.theme_filtered.is_empty()).then_some(0));
+            preview_selected_theme(ui);
+            ui.dirty = true;
+        }
+        Action::ThemeNextCategory => {
+            ui.theme_category = ui.theme_category.next();
+            ui.update_theme_filter();
+            ui.theme_state.select((!ui.theme_filtered.is_empty()).then_some(0));
+            preview_selected_theme(ui);
             ui.dirty = true;
         }
         Action::ThemeCustomize => {
@@ -2244,6 +2301,7 @@ fn handle_action(
             ui.mode = if ui.mode == InputMode::Help {
                 InputMode::Normal
             } else {
+                ui.help_scroll = 0;
                 InputMode::Help
             };
             ui.dirty = true;
@@ -2908,6 +2966,12 @@ fn main() -> Result<()> {
 
     let mut last_tick = Instant::now();
     let mut last_viz_tick = Instant::now();
+    let mut last_lyrics_tick = Instant::now();
+    let mut last_active_lyric: Option<usize> = None;
+    let mut watch_paths: Vec<PathBuf> = Vec::new();
+    let mut last_library_fingerprint: Option<u64> = None;
+    let mut last_watch_check = Instant::now();
+    let mut watch_rx: Option<std::sync::mpsc::Receiver<u64>> = None;
 
     let mut quit = false;
     loop {
@@ -2964,12 +3028,19 @@ fn main() -> Result<()> {
         }
 
         let viz_active = ui.show_visualizer && ui.screen == Screen::Player;
+        let synced_lyrics_visible = player.status() == PlaybackStatus::Playing
+            && ui.lyrics.as_ref().is_some_and(|l| l.synced)
+            && ((!ui.zen_mode && ui.show_lyrics)
+                || (ui.zen_mode && ui.zen_show_lyrics && !ui.zen_menu_open));
         let viz_interval = Duration::from_secs_f64(1.0 / ui.visualizer_fps.clamp(1, 60) as f64);
-        let poll_timeout = if viz_active && (player.status() == PlaybackStatus::Playing || visualizer.has_motion()) {
+        let mut poll_timeout = if viz_active && (player.status() == PlaybackStatus::Playing || visualizer.has_motion()) {
             viz_interval.min(Duration::from_millis(50))
         } else {
             Duration::from_millis(50)
         };
+        if synced_lyrics_visible {
+            poll_timeout = poll_timeout.min(Duration::from_millis(40));
+        }
 
         let first_ready = match event::poll(poll_timeout) {
             Ok(ready) => ready,
@@ -3098,11 +3169,29 @@ fn main() -> Result<()> {
                                         ui.dirty = true;
                                     }
                                 } else if ui.mode == InputMode::Themes
+                                    && ui
+                                        .theme_tab_rects
+                                        .iter()
+                                        .any(|(_, r)| rect_contains(*r, col, row))
+                                {
+                                    if let Some(&(cat, _)) = ui
+                                        .theme_tab_rects
+                                        .iter()
+                                        .find(|(_, r)| rect_contains(*r, col, row))
+                                    {
+                                        ui.theme_category = cat;
+                                        ui.update_theme_filter();
+                                        ui.theme_state
+                                            .select((!ui.theme_filtered.is_empty()).then_some(0));
+                                        preview_selected_theme(&mut ui);
+                                        ui.dirty = true;
+                                    }
+                                } else if ui.mode == InputMode::Themes
                                     && rect_contains(ui.layout.overlay_list_inner, col, row)
                                 {
                                     let idx = ui.theme_state.offset()
                                         + (row - ui.layout.overlay_list_inner.y) as usize;
-                                    if idx < ui.theme_presets.len() {
+                                    if idx < ui.theme_filtered.len() {
                                         let now = Instant::now();
                                         let is_double = overlay_last_click
                                             .map(|(p, t)| {
@@ -3327,6 +3416,9 @@ fn main() -> Result<()> {
                                     ui.scroll_themes(-3);
                                     preview_selected_theme(&mut ui);
                                     ui.dirty = true;
+                                } else if ui.mode == InputMode::Help {
+                                    ui.help_scroll = ui.help_scroll.saturating_sub(3);
+                                    ui.dirty = true;
                                 } else if ui.mode == InputMode::Lyrics {
                                     ui.lyrics_scroll = ui.lyrics_scroll.saturating_sub(3);
                                     ui.dirty = true;
@@ -3378,6 +3470,9 @@ fn main() -> Result<()> {
                                 } else if ui.mode == InputMode::Themes {
                                     ui.scroll_themes(3);
                                     preview_selected_theme(&mut ui);
+                                    ui.dirty = true;
+                                } else if ui.mode == InputMode::Help {
+                                    ui.help_scroll = ui.help_scroll.saturating_add(3);
                                     ui.dirty = true;
                                 } else if ui.mode == InputMode::Lyrics {
                                     ui.lyrics_scroll = ui.lyrics_scroll.saturating_add(3);
@@ -3521,6 +3616,23 @@ fn main() -> Result<()> {
                                 &mut app_config,
                             );
                         }
+                    } else if ui.screen == Screen::Player
+                        && ui.mode == InputMode::Normal
+                        && ui.show_lyrics
+                        && !ui.zen_mode
+                        && matches!(
+                            mouse_event.kind,
+                            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                        )
+                        && rect_contains(ui.layout.lyrics_pane_rect, col, row)
+                    {
+                        ui.lyrics_scroll = if matches!(mouse_event.kind, MouseEventKind::ScrollDown)
+                        {
+                            ui.lyrics_scroll.saturating_add(3)
+                        } else {
+                            ui.lyrics_scroll.saturating_sub(3)
+                        };
+                        ui.dirty = true;
                     } else if ui.screen == Screen::Player
                         && ui.mode == InputMode::Normal
                         && matches!(mouse_event.kind, MouseEventKind::Down(MouseButton::Left))
@@ -3708,6 +3820,56 @@ fn main() -> Result<()> {
             lyrics_loader.reset();
             palette_cache.clear();
             palette_rx = None;
+            watch_paths.clear();
+            last_library_fingerprint = None;
+            watch_rx = None;
+        }
+
+        if watch_paths != active_paths {
+            watch_paths = active_paths.clone();
+            last_library_fingerprint = None;
+            watch_rx = None;
+            last_watch_check = Instant::now();
+        }
+
+        if ui.screen == Screen::Player
+            && !active_paths.is_empty()
+            && bg_scan_rx.is_none()
+            && watch_rx.is_none()
+            && (ui.watch_check_now || last_watch_check.elapsed() >= Duration::from_secs(2))
+        {
+            ui.watch_check_now = false;
+            last_watch_check = Instant::now();
+            watch_rx = Some(spawn_fingerprint_check(&active_paths));
+        }
+
+        if let Some(rx) = watch_rx.take() {
+            match rx.try_recv() {
+                Ok(fp) => {
+                    if last_library_fingerprint.is_none() {
+                        last_library_fingerprint = Some(fp);
+                    } else if last_library_fingerprint != Some(fp) {
+                        last_library_fingerprint = Some(fp);
+                        if bg_scan_rx.is_none() && !active_paths.is_empty() {
+                            let (cancel, scan_rx) = Library::spawn_background_scan(
+                                active_paths.clone(),
+                                config::library_cache_path(),
+                                config::cover_cache_dir(),
+                            );
+                            bg_scan_rx = Some(BgScan {
+                                started_empty: library.is_empty(),
+                                silent: true,
+                                cancel,
+                                rx: scan_rx,
+                            });
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    watch_rx = Some(rx);
+                }
+            }
         }
 
         if ui.lyrics_force_fetch {
@@ -3715,7 +3877,7 @@ fn main() -> Result<()> {
             lyrics_loader.clear_dedup();
             maybe_request_online_lyrics(&player, &library, &mut ui, &mut lyrics_loader, true);
         } else if ui.online_lyrics
-            && (ui.mode == InputMode::Lyrics
+            && ((!ui.zen_mode && ui.show_lyrics)
                 || (ui.zen_mode && ui.zen_show_lyrics && !ui.zen_menu_open))
             && ui.lyrics.is_none()
         {
@@ -3755,6 +3917,7 @@ fn main() -> Result<()> {
                     if scanned.is_empty() {
                         ui.set_status("no audio files found");
                     } else {
+                        let old_count = library.tracks().len();
                         let new_count = scanned.len();
                         library = scanned;
                         ui.update_filter(&library);
@@ -3767,6 +3930,10 @@ fn main() -> Result<()> {
                             ui.queue_state.select(Some(0));
                             let _ = player.load_and_play_current();
                             ui.set_status(format!("loaded {new_count} tracks"));
+                        } else if scan.silent {
+                            if new_count != old_count {
+                                ui.set_status(format!("library updated · {new_count} tracks"));
+                            }
                         } else {
                             ui.set_status(format!("library synced · {new_count} tracks"));
                         }
@@ -3795,6 +3962,21 @@ fn main() -> Result<()> {
             } else {
                 ui.target_theme = None;
             }
+        }
+
+        if synced_lyrics_visible && last_lyrics_tick.elapsed() >= Duration::from_millis(40) {
+            last_lyrics_tick = Instant::now();
+            player.refresh_timing();
+            let cur = ui
+                .lyrics
+                .as_ref()
+                .and_then(|l| l.active_line_index(player.position()));
+            if cur != last_active_lyric {
+                last_active_lyric = cur;
+                ui.dirty = true;
+            }
+        } else if !synced_lyrics_visible {
+            last_active_lyric = None;
         }
 
         if last_tick.elapsed() >= Duration::from_millis(250) {

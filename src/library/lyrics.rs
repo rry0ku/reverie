@@ -105,10 +105,52 @@ fn parse_ttml_time(raw: &str) -> Option<f64> {
     }
 }
 
+fn parse_lrc_timestamp(tag: &str) -> Option<f64> {
+    let mut parts = tag.split(':');
+    let first = parts.next()?.trim();
+    let second = parts.next()?.trim();
+    if let Some(frac) = parts.next() {
+        if parts.next().is_some() {
+            return None;
+        }
+        // Handle [mm:ss:xx] (2-digit centiseconds or 3-digit milliseconds) used by KuGou/older LRC files.
+        let mins: f64 = first.parse().ok()?;
+        let secs: f64 = second.parse().ok()?;
+        let frac_str = frac.trim();
+        let frac_val: f64 = frac_str.parse().ok()?;
+        let divisor = match frac_str.len() {
+            1 => 10.0,
+            2 => 100.0,
+            3 => 1000.0,
+            _ => return None,
+        };
+        if mins.is_finite()
+            && secs.is_finite()
+            && frac_val.is_finite()
+            && mins >= 0.0
+            && secs >= 0.0
+            && frac_val >= 0.0
+        {
+            Some(mins * 60.0 + secs + frac_val / divisor)
+        } else {
+            None
+        }
+    } else {
+        let mins: f64 = first.parse().ok()?;
+        let secs: f64 = second.parse().ok()?;
+        if mins.is_finite() && secs.is_finite() && mins >= 0.0 && secs >= 0.0 {
+            Some(mins * 60.0 + secs)
+        } else {
+            None
+        }
+    }
+}
+
 /// Parses `.lrc` formatted text (falling back to plain unsynced lines).
 pub fn parse_lrc(raw: &str, source: &str) -> Lyrics {
     let mut synced_lines: Vec<LyricLine> = Vec::new();
     let mut plain_lines: Vec<LyricLine> = Vec::new();
+    let mut offset_ms: f64 = 0.0;
 
     for raw_line in raw.lines() {
         let mut rest = raw_line.trim();
@@ -119,10 +161,19 @@ pub fn parse_lrc(raw: &str, source: &str) -> Lyrics {
                 break;
             };
             let inside = &after_open[..close_idx];
-            if let Some(t) = parse_timestamp(inside) {
+            if let Some(t) = parse_lrc_timestamp(inside) {
                 times.push(t);
                 rest = after_open[close_idx + 1..].trim();
             } else {
+                if let Some((tag, val)) = inside.split_once(':') {
+                    if tag.trim().eq_ignore_ascii_case("offset") {
+                        if let Ok(ms) = val.trim().parse::<f64>() {
+                            if ms.is_finite() {
+                                offset_ms = ms;
+                            }
+                        }
+                    }
+                }
                 rest = "";
                 break;
             }
@@ -144,6 +195,14 @@ pub fn parse_lrc(raw: &str, source: &str) -> Lyrics {
     }
 
     if !synced_lines.is_empty() {
+        if offset_ms != 0.0 {
+            let shift_secs = offset_ms / 1000.0;
+            for line in &mut synced_lines {
+                if let Some(t) = line.time_secs.as_mut() {
+                    *t = (*t - shift_secs).max(0.0);
+                }
+            }
+        }
         synced_lines.sort_by(|a, b| {
             a.time_secs
                 .unwrap_or(0.0)
@@ -526,13 +585,20 @@ fn parse_lyricsplus_json(body: &str, source: &str) -> Option<Lyrics> {
             .get("time")
             .or_else(|| item.get("startTime"))
             .and_then(Value::as_f64);
-        let time_secs = ms.map(|t| if t >= 1000.0 { t / 1000.0 } else { t });
+        let time_secs = ms.map(|t| (t / 1000.0).max(0.0));
         lines.push(LyricLine { time_secs, text });
     }
     if lines.is_empty() {
         return None;
     }
     let synced = lines.iter().any(|l| l.time_secs.is_some());
+    if synced {
+        lines.sort_by(|a, b| {
+            a.time_secs
+                .unwrap_or(0.0)
+                .total_cmp(&b.time_secs.unwrap_or(0.0))
+        });
+    }
     Some(Lyrics {
         lines,
         synced,
@@ -1140,5 +1206,31 @@ mod tests {
         let c2 = sanitize_query(&q2);
         assert_eq!(c2.artist, "Mr.Kitty");
         assert_eq!(c2.title, "After Dark");
+    }
+
+    #[test]
+    fn parses_lrc_offset_and_colon_centiseconds() {
+        let raw = "[offset:500]\n[00:05:50]Exact line\n[00:02.00]Earlier line\n";
+        let lyrics = parse_lrc(raw, "KuGou");
+        assert!(lyrics.synced);
+        assert_eq!(lyrics.lines.len(), 2);
+        assert_eq!(lyrics.lines[0].time_secs, Some(1.5));
+        assert_eq!(lyrics.lines[0].text, "Earlier line");
+        assert_eq!(lyrics.lines[1].time_secs, Some(5.0));
+        assert_eq!(lyrics.lines[1].text, "Exact line");
+    }
+
+    #[test]
+    fn parses_lyricsplus_sub_second_ms_and_sorts() {
+        let lp = r#"{"data":{"lyrics":[{"time":1500,"text":"Second"},{"time":500,"text":"First"}]}}"#;
+        let res = parse_lyricsplus_json(lp, "LyricsPlus");
+        assert!(res.is_some());
+        if let Some(l) = res {
+            assert!(l.synced);
+            assert_eq!(l.lines[0].time_secs, Some(0.5));
+            assert_eq!(l.lines[0].text, "First");
+            assert_eq!(l.lines[1].time_secs, Some(1.5));
+            assert_eq!(l.lines[1].text, "Second");
+        }
     }
 }

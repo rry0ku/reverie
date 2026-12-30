@@ -231,6 +231,48 @@ impl Library {
         (cancel, rx)
     }
 
+    /// Computes a fast order-independent metadata fingerprint of all audio files under `roots`.
+    pub fn fingerprint_paths(roots: &[PathBuf]) -> u64 {
+        fn fnv1a(mut h: u64, bytes: &[u8]) -> u64 {
+            for &b in bytes {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            h
+        }
+
+        let mut acc: u64 = 0;
+        let mut count: u64 = 0;
+        for root in roots {
+            if root.is_file() {
+                if is_audio_file(root) {
+                    let (mtime, size) = file_stat(root);
+                    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                    h = fnv1a(h, root.to_string_lossy().as_bytes());
+                    h = fnv1a(h, &mtime.to_le_bytes());
+                    h = fnv1a(h, &size.to_le_bytes());
+                    acc = acc.wrapping_add(h);
+                    count = count.wrapping_add(1);
+                }
+            } else if root.is_dir() {
+                for entry in WalkDir::new(root).follow_links(true).into_iter().flatten() {
+                    let path = entry.path();
+                    if !path.is_file() || !is_audio_file(path) {
+                        continue;
+                    }
+                    let (mtime, size) = file_stat(path);
+                    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                    h = fnv1a(h, path.to_string_lossy().as_bytes());
+                    h = fnv1a(h, &mtime.to_le_bytes());
+                    h = fnv1a(h, &size.to_le_bytes());
+                    acc = acc.wrapping_add(h);
+                    count = count.wrapping_add(1);
+                }
+            }
+        }
+        fnv1a(acc ^ 0x9e37_79b9_7f4a_7c15, &count.to_le_bytes())
+    }
+
     pub fn tracks(&self) -> &[Track] {
         &self.tracks
     }
@@ -445,6 +487,30 @@ mod tests {
         let lib = Library::scan_paths_cancellable(&[dir.clone()], &cache_path, &cover_dir, &cancel)?;
         assert!(lib.is_empty());
         assert!(!cache_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn fingerprint_changes_when_audio_file_added_or_removed() -> Result<()> {
+        let dir = unique_tmp_dir("reverie_fp_test");
+        fs::create_dir_all(&dir)?;
+        let f1 = dir.join("one.wav");
+        fs::write(&f1, b"abc")?;
+
+        let fp1 = Library::fingerprint_paths(&[dir.clone()]);
+        // Non-audio file must not change the fingerprint.
+        fs::write(dir.join("notes.txt"), b"hello")?;
+        assert_eq!(Library::fingerprint_paths(&[dir.clone()]), fp1);
+
+        let f2 = dir.join("two.wav");
+        fs::write(&f2, b"xyz")?;
+        let fp2 = Library::fingerprint_paths(&[dir.clone()]);
+        assert_ne!(fp2, fp1);
+
+        fs::remove_file(&f2)?;
+        assert_eq!(Library::fingerprint_paths(&[dir.clone()]), fp1);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

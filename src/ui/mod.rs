@@ -116,7 +116,7 @@ impl SortMode {
 pub const TAG_FIELD_LABELS: [&str; 5] = ["title", "artist", "album", "genre", "track #"];
 
 pub use terminal::TerminalGuard;
-pub use theme::{THEME_SLOTS, Theme, format_hex, parse_hex};
+pub use theme::{THEME_SLOTS, Theme, ThemeCategory, format_hex, parse_hex};
 
 // Colors are sourced dynamically from UiState::theme.
 
@@ -200,6 +200,7 @@ pub struct BrowserEntry {
     pub name: String,
     pub path: PathBuf,
     pub kind: BrowserEntryKind,
+    pub track_count: Option<usize>,
 }
 
 /// Clickable controls inside the now-playing bar.
@@ -237,6 +238,7 @@ pub struct LayoutRects {
     pub eq_slider_rects: [Rect; 5],
     pub library_list_inner: Rect,
     pub queue_list_inner: Rect,
+    pub lyrics_pane_rect: Rect,
     pub progress_bar: Rect,
     pub volume_bar: Rect,
     pub btn_prev: Rect,
@@ -259,6 +261,7 @@ pub struct UiState {
     pub screen: Screen,
     pub focus: FocusPane,
     pub show_queue: bool,
+    pub show_lyrics: bool,
     pub show_visualizer: bool,
     pub visualizer_fps: u32,
     pub viz_bars: Vec<f32>,
@@ -288,6 +291,9 @@ pub struct UiState {
     pub theme: Theme,
     pub theme_before_menu: Option<Theme>,
     pub theme_presets: Vec<Theme>,
+    pub theme_category: ThemeCategory,
+    pub theme_filtered: Vec<usize>,
+    pub theme_tab_rects: Vec<(ThemeCategory, Rect)>,
     pub theme_state: ListState,
     pub theme_slot_state: ListState,
     pub theme_hex_input: String,
@@ -344,6 +350,8 @@ pub struct UiState {
     pub cmd_menu_offset: usize,
     pub reset_confirm_step: u8,
     pub just_reset: bool,
+    pub watch_check_now: bool,
+    pub help_scroll: usize,
     pub dragging_queue_index: Option<usize>,
     pub dirty: bool,
 }
@@ -366,6 +374,7 @@ impl UiState {
             screen: Screen::Home,
             focus: FocusPane::Library,
             show_queue: false,
+            show_lyrics: false,
             show_visualizer: false,
             visualizer_fps: 60,
             viz_bars: Vec::new(),
@@ -395,6 +404,9 @@ impl UiState {
             theme: Theme::default(),
             theme_before_menu: None,
             theme_presets: Theme::presets(),
+            theme_category: ThemeCategory::All,
+            theme_filtered: (0..Theme::presets().len()).collect(),
+            theme_tab_rects: Vec::new(),
             theme_state: ListState::default(),
             theme_slot_state: ListState::default(),
             theme_hex_input: String::new(),
@@ -451,6 +463,8 @@ impl UiState {
             cmd_menu_offset: 0,
             reset_confirm_step: 0,
             just_reset: false,
+            watch_check_now: false,
+            help_scroll: 0,
             dragging_queue_index: None,
             dirty: true,
         }
@@ -765,10 +779,22 @@ impl UiState {
                     continue;
                 }
                 if path.is_dir() {
+                    let count = fs::read_dir(&path)
+                        .ok()
+                        .map(|rd| {
+                            rd.flatten()
+                                .filter(|e| {
+                                    let ep = e.path();
+                                    ep.is_file() && crate::library::is_audio_file(&ep)
+                                })
+                                .count()
+                        })
+                        .filter(|&c| c > 0);
                     dirs.push(BrowserEntry {
                         name,
                         path,
                         kind: BrowserEntryKind::SubDir,
+                        track_count: count,
                     });
                 }
             }
@@ -781,12 +807,14 @@ impl UiState {
             name: "open this folder".to_string(),
             path: dir.clone(),
             kind: BrowserEntryKind::OpenCurrent,
+            track_count: None,
         });
         if let Some(parent) = dir.parent() {
             entries.push(BrowserEntry {
                 name: "..".to_string(),
                 path: parent.to_path_buf(),
                 kind: BrowserEntryKind::Parent,
+                track_count: None,
             });
         }
         entries.extend(dirs);
@@ -862,8 +890,22 @@ impl UiState {
         scroll_list_offset(&mut self.browser_state, len, height, delta);
     }
 
+    pub fn update_theme_filter(&mut self) {
+        self.theme_filtered = self
+            .theme_presets
+            .iter()
+            .enumerate()
+            .filter(|(_, preset)| {
+                self.theme_category == ThemeCategory::All
+                    || Theme::category_of(&preset.name) == self.theme_category
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        clamp_list_state(&mut self.theme_state, self.theme_filtered.len());
+    }
+
     pub fn move_theme_selection(&mut self, delta: isize) {
-        move_list_state(&mut self.theme_state, self.theme_presets.len(), delta);
+        move_list_state(&mut self.theme_state, self.theme_filtered.len(), delta);
     }
 
     pub fn move_theme_slot_selection(&mut self, delta: isize) {
@@ -871,7 +913,7 @@ impl UiState {
     }
 
     pub fn scroll_themes(&mut self, delta: isize) {
-        let len = self.theme_presets.len();
+        let len = self.theme_filtered.len();
         let height = self.layout.overlay_list_inner.height as usize;
         scroll_list_offset(&mut self.theme_state, len, height, delta);
     }
@@ -1053,7 +1095,6 @@ pub fn render(frame: &mut Frame, state: &mut UiState, player: &Player, library: 
             render_themes_overlay(frame, area, state)
         }
         InputMode::TrackInfo => render_track_info_overlay(frame, area, state, library),
-        InputMode::Lyrics => render_lyrics_overlay(frame, area, state, player),
         InputMode::Equalizer => render_equalizer_overlay(frame, area, state),
         InputMode::AudioDevices => render_audio_devices_overlay(frame, area, state),
         InputMode::TagEdit => render_tag_editor_overlay(frame, area, state),
@@ -1312,23 +1353,36 @@ fn render_player_screen(
 
     render_header_bar(frame, vertical[0], state);
 
+    let body_area = if state.show_lyrics && area.width >= 68 {
+        let lyrics_w = compute_lyrics_pane_width(state, area.width);
+        let split = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(lyrics_w), Constraint::Min(30)])
+            .split(vertical[1]);
+        render_lyrics_pane(frame, split[0], state, player);
+        split[1]
+    } else {
+        state.layout.lyrics_pane_rect = Rect::default();
+        vertical[1]
+    };
+
     if state.show_queue {
-        let panes = if area.width >= 76 {
+        let panes = if body_area.width >= 76 {
             Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
-                .split(vertical[1])
+                .split(body_area)
         } else {
             Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
-                .split(vertical[1])
+                .split(body_area)
         };
         render_library_pane(frame, panes[0], state, player, library);
         render_queue_pane(frame, panes[1], state, player, library);
     } else {
         state.layout.queue_list_inner = Rect::default();
-        render_library_pane(frame, vertical[1], state, player, library);
+        render_library_pane(frame, body_area, state, player, library);
     }
 
     if show_viz {
@@ -1448,9 +1502,6 @@ fn render_zen_screen(
     let artist_str = track
         .and_then(|t| t.artist.as_deref())
         .unwrap_or("");
-    let album_str = track
-        .and_then(|t| t.album.as_deref())
-        .unwrap_or("");
 
     if minimal_mode {
         let mut info_lines = vec![Line::from(Span::styled(
@@ -1464,14 +1515,6 @@ fn render_zen_screen(
                 truncate_display_width(artist_str, inner.width as usize),
                 Style::default()
                     .fg(state.theme.c_accent())
-                    .add_modifier(Modifier::ITALIC),
-            )));
-        }
-        if !album_str.is_empty() {
-            info_lines.push(Line::from(Span::styled(
-                truncate_display_width(album_str, inner.width as usize),
-                Style::default()
-                    .fg(state.theme.c_ink_muted())
                     .add_modifier(Modifier::ITALIC),
             )));
         }
@@ -1567,14 +1610,6 @@ fn render_zen_screen(
             truncate_display_width(artist_str, right_rows[0].width as usize),
             Style::default()
                 .fg(state.theme.c_accent())
-                .add_modifier(Modifier::ITALIC),
-        )));
-    }
-    if !album_str.is_empty() {
-        header_lines.push(Line::from(Span::styled(
-            truncate_display_width(album_str, right_rows[0].width as usize),
-            Style::default()
-                .fg(state.theme.c_ink_muted())
                 .add_modifier(Modifier::ITALIC),
         )));
     }
@@ -1678,30 +1713,14 @@ fn render_zen_screen(
         if let Some(lyrics) = &state.lyrics {
             let active = lyrics.active_line_index(player.position());
             let vh = right_rows[1].height as usize;
-            let start = active
-                .map(|a| a.saturating_sub(vh / 2))
-                .unwrap_or_else(|| state.lyrics_scroll.min(lyrics.lines.len().saturating_sub(vh)));
-            let lines: Vec<Line> = lyrics
-                .lines
-                .iter()
-                .enumerate()
-                .skip(start)
-                .take(vh)
-                .map(|(idx, line)| {
-                    let is_act = active == Some(idx);
-                    let style = if is_act {
-                        Style::default()
-                            .fg(state.theme.c_accent())
-                            .add_modifier(Modifier::BOLD | Modifier::ITALIC)
-                    } else {
-                        Style::default().fg(state.theme.c_ink_muted())
-                    };
-                    Line::from(Span::styled(
-                        truncate_display_width(&line.text, right_rows[1].width as usize),
-                        style,
-                    ))
-                })
-                .collect();
+            let lines = build_lyrics_display_lines(
+                lyrics,
+                active,
+                right_rows[1].width as usize,
+                vh,
+                state.lyrics_scroll,
+                &state.theme,
+            );
             frame.render_widget(Paragraph::new(lines), right_rows[1]);
         } else if state.lyrics_loading {
             let msg = format!("fetching lyrics ({})…", state.lyrics_provider.label());
@@ -1955,6 +1974,15 @@ fn render_library_pane(
         ]))
         .block(
             Block::default()
+                .title_top(
+                    Line::from(Span::styled(
+                        format!(" {} / {} ", state.filtered_library.len(), library.tracks().len()),
+                        Style::default()
+                            .fg(state.theme.c_ink_muted())
+                            .add_modifier(Modifier::ITALIC),
+                    ))
+                    .alignment(Alignment::Right),
+                )
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(search_border)
@@ -2180,16 +2208,30 @@ fn render_library_pane(
                     Span::raw("  "),
                 ];
 
+                let hit_style = Style::default()
+                    .fg(state.theme.c_accent())
+                    .add_modifier(Modifier::BOLD);
+                let has_query = !state.search_query.trim().is_empty();
                 if split_artist {
                     let display_title = if state.favorites.contains(&track.path) {
                         format!("♥ {}", track.title)
                     } else {
                         track.title.clone()
                     };
-                    spans.push(Span::styled(
-                        pad_to_display_width(&display_title, title_w),
-                        title_style,
-                    ));
+                    if has_query {
+                        spans.extend(highlight_padded_spans(
+                            &display_title,
+                            title_w,
+                            &state.search_query,
+                            title_style,
+                            hit_style,
+                        ));
+                    } else {
+                        spans.push(Span::styled(
+                            pad_to_display_width(&display_title, title_w),
+                            title_style,
+                        ));
+                    }
                     spans.push(Span::raw("  "));
                     let (artist_text, artist_style) = match track.artist.as_deref() {
                         Some(a) if !a.is_empty() => (
@@ -2200,20 +2242,40 @@ fn render_library_pane(
                         ),
                         _ => ("—", Style::default().fg(state.theme.c_border())),
                     };
-                    spans.push(Span::styled(
-                        pad_to_display_width(artist_text, artist_w),
-                        artist_style,
-                    ));
+                    if has_query && artist_text != "—" {
+                        spans.extend(highlight_padded_spans(
+                            artist_text,
+                            artist_w,
+                            &state.search_query,
+                            artist_style,
+                            hit_style.add_modifier(Modifier::ITALIC),
+                        ));
+                    } else {
+                        spans.push(Span::styled(
+                            pad_to_display_width(artist_text, artist_w),
+                            artist_style,
+                        ));
+                    }
                 } else {
                     let display_title = if state.favorites.contains(&track.path) {
                         format!("♥ {}", track.title)
                     } else {
                         track.title.clone()
                     };
-                    spans.push(Span::styled(
-                        pad_to_display_width(&display_title, rem),
-                        title_style,
-                    ));
+                    if has_query {
+                        spans.extend(highlight_padded_spans(
+                            &display_title,
+                            rem,
+                            &state.search_query,
+                            title_style,
+                            hit_style,
+                        ));
+                    } else {
+                        spans.push(Span::styled(
+                            pad_to_display_width(&display_title, rem),
+                            title_style,
+                        ));
+                    }
                 }
                 spans.push(Span::styled(dur_cell, dur_style));
 
@@ -2297,7 +2359,16 @@ fn render_queue_pane(
                         state.theme.c_ink_muted()
                     }),
                 ),
-                Span::styled(t_out, Style::default().fg(fg)),
+                Span::styled(
+                    t_out,
+                    Style::default()
+                        .fg(fg)
+                        .add_modifier(if is_playing {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
                 Span::styled(
                     a_out,
                     Style::default()
@@ -2318,7 +2389,18 @@ fn render_queue_pane(
         })
         .collect();
 
-    let title = format!(" queue · {} ", player.queue().len());
+    let rem_secs: f64 = player
+        .queue()
+        .items()
+        .iter()
+        .skip(current_idx.unwrap_or(0))
+        .map(|p| library.get_by_path(p).map(|t| t.duration_secs()).unwrap_or(0.0))
+        .sum();
+    let title = if rem_secs > 0.0 {
+        format!(" queue · {} · {} ", player.queue().len(), format_duration_hm(rem_secs))
+    } else {
+        format!(" queue · {} ", player.queue().len())
+    };
     let focused = state.focus == FocusPane::Queue;
     let list = List::new(items)
         .block(
@@ -2379,17 +2461,24 @@ fn render_now_playing_bar(
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(state.theme.c_border()))
         .padding(Padding::horizontal(1));
-    let mut badges = Vec::new();
+    let mut badges: Vec<String> = Vec::new();
     match state.ab_loop {
-        AbLoopState::PointA(_) => badges.push("A-?"),
-        AbLoopState::Active(_, _) => badges.push("A-B"),
+        AbLoopState::PointA(_) => badges.push("A-?".to_string()),
+        AbLoopState::Active(_, _) => badges.push("A-B".to_string()),
         AbLoopState::Off => {}
     }
+    let rate = player.rate();
+    if (rate - 1.0).abs() > 0.01 {
+        badges.push(format!("{rate:.2}x"));
+    }
+    if state.eq_bands.iter().any(|&g| g != 0) {
+        badges.push("EQ".to_string());
+    }
     if state.muted {
-        badges.push("muted");
+        badges.push("muted".to_string());
     }
     if let Some(ref timer) = state.sleep_timer_label {
-        badges.push(timer.as_str());
+        badges.push(timer.clone());
     }
     if !badges.is_empty() {
         block = block.title_top(
@@ -2739,9 +2828,190 @@ fn render_now_playing_bar(
     }
 }
 
+fn format_duration_hm(secs: f64) -> String {
+    let total = secs.max(0.0).round() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+fn wrap_text_lines(text: &str, max_width: usize) -> Vec<String> {
+    if max_width == 0 || text.is_empty() {
+        return vec![String::new()];
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut cur_w = 0usize;
+
+    for word in text.split_whitespace() {
+        let ww = display_width(word);
+        if current.is_empty() {
+            if ww <= max_width {
+                current.push_str(word);
+                cur_w = ww;
+            } else {
+                for ch in word.chars() {
+                    let cw = display_width(&ch.to_string());
+                    if cur_w + cw > max_width && !current.is_empty() {
+                        lines.push(std::mem::take(&mut current));
+                        cur_w = 0;
+                    }
+                    current.push(ch);
+                    cur_w += cw;
+                }
+            }
+        } else if cur_w + 1 + ww <= max_width {
+            current.push(' ');
+            current.push_str(word);
+            cur_w += 1 + ww;
+        } else {
+            lines.push(std::mem::take(&mut current));
+            if ww <= max_width {
+                current.push_str(word);
+                cur_w = ww;
+            } else {
+                cur_w = 0;
+                for ch in word.chars() {
+                    let cw = display_width(&ch.to_string());
+                    if cur_w + cw > max_width && !current.is_empty() {
+                        lines.push(std::mem::take(&mut current));
+                        cur_w = 0;
+                    }
+                    current.push(ch);
+                    cur_w += cw;
+                }
+            }
+        }
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+fn build_lyrics_display_lines(
+    lyrics: &Lyrics,
+    active: Option<usize>,
+    max_width: usize,
+    vh: usize,
+    scroll: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    if vh == 0 {
+        return Vec::new();
+    }
+    let mut wrapped_rows: Vec<(usize, String)> = Vec::new();
+    let mut active_first: Option<usize> = None;
+    for (idx, line) in lyrics.lines.iter().enumerate() {
+        if active == Some(idx) && active_first.is_none() {
+            active_first = Some(wrapped_rows.len());
+        }
+        for part in wrap_text_lines(&line.text, max_width) {
+            wrapped_rows.push((idx, part));
+        }
+    }
+    let total = wrapped_rows.len();
+    let start = if let Some(act_row) = active_first {
+        act_row.saturating_sub(vh / 2).min(total.saturating_sub(vh))
+    } else {
+        scroll.min(total.saturating_sub(vh))
+    };
+
+    wrapped_rows
+        .into_iter()
+        .skip(start)
+        .take(vh)
+        .map(|(idx, text)| {
+            let style = match active {
+                Some(a) if idx == a => Style::default()
+                    .fg(theme.c_accent())
+                    .add_modifier(Modifier::BOLD | Modifier::ITALIC),
+                Some(a) if idx < a => Style::default().fg(theme.c_border()),
+                _ => Style::default().fg(theme.c_ink_muted()),
+            };
+            Line::from(Span::styled(text, style))
+        })
+        .collect()
+}
+
+fn highlight_padded_spans(
+    text: &str,
+    width: usize,
+    query: &str,
+    base: Style,
+    hit: Style,
+) -> Vec<Span<'static>> {
+    let truncated = truncate_display_width(text, width);
+    let pad = width.saturating_sub(display_width(&truncated));
+    let chars: Vec<char> = truncated.chars().collect();
+    let mut matched = vec![false; chars.len()];
+    let lower_chars: Vec<char> = chars
+        .iter()
+        .flat_map(|c| c.to_lowercase())
+        .take(chars.len())
+        .collect();
+    let lower_str: String = lower_chars.iter().collect();
+
+    for token in query.split_whitespace() {
+        let t_low = token.to_lowercase();
+        if t_low.is_empty() {
+            continue;
+        }
+        if let Some(byte_pos) = lower_str.find(&t_low) {
+            let char_start = lower_str[..byte_pos].chars().count();
+            let char_len = t_low.chars().count();
+            for m in matched.iter_mut().skip(char_start).take(char_len) {
+                *m = true;
+            }
+        } else {
+            let t_chars: Vec<char> = t_low.chars().collect();
+            let mut ti = 0;
+            for (ci, &ch) in lower_chars.iter().enumerate() {
+                if ti < t_chars.len() && ch == t_chars[ti] {
+                    matched[ci] = true;
+                    ti += 1;
+                }
+            }
+        }
+    }
+
+    let mut spans = Vec::new();
+    let mut buf = String::new();
+    let mut cur_hit: Option<bool> = None;
+    for (ch, is_hit) in chars.into_iter().zip(matched) {
+        if cur_hit == Some(is_hit) {
+            buf.push(ch);
+        } else {
+            if !buf.is_empty() {
+                spans.push(Span::styled(
+                    std::mem::take(&mut buf),
+                    if cur_hit == Some(true) { hit } else { base },
+                ));
+            }
+            buf.push(ch);
+            cur_hit = Some(is_hit);
+        }
+    }
+    if !buf.is_empty() {
+        spans.push(Span::styled(
+            buf,
+            if cur_hit == Some(true) { hit } else { base },
+        ));
+    }
+    if pad > 0 {
+        spans.push(Span::styled(" ".repeat(pad), base));
+    }
+    spans
+}
+
 fn render_help_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) {
-    let popup_w = 78u16.min(area.width.saturating_sub(4));
-    let popup_h = 22u16.min(area.height.saturating_sub(4));
+    let popup_w = 72u16.min(area.width.saturating_sub(4));
+    let popup_h = 24u16.min(area.height.saturating_sub(4));
     let x = area.x + (area.width.saturating_sub(popup_w)) / 2;
     let y = area.y + (area.height.saturating_sub(popup_h)) / 2;
     let rect = Rect::new(x, y, popup_w, popup_h);
@@ -2749,66 +3019,77 @@ fn render_help_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) {
 
     frame.render_widget(Clear, rect);
 
-    let left = [
-        ("j/k, ↑/↓", "move selection"),
-        ("g / G", "top / bottom"),
-        ("Enter / 2x", "play selected"),
-        ("Space / x", "pause / stop"),
-        ("h/l, ←/→", "seek -5s / +5s"),
-        ("n / p", "next / prev"),
-        ("+ / - / m", "vol / mute"),
-        ("[ / ]", "rate -/+"),
-        ("s / r / b", "shf / rpt / A-B"),
-        ("Q / Tab", "toggle queue"),
-        ("a / A / d", "add / next / del"),
-        ("C / J / K", "clear / reorder"),
-        ("v / V", "viz / viz fps"),
-    ];
-    let right = [
-        ("1..6", "all/art/alb/gen/fav/hist"),
-        ("S / R", "sort / rescan"),
-        ("f", "toggle favorite"),
-        ("i / E", "info / edit tags"),
-        ("L", "lyrics viewer"),
-        ("e / D", "equalizer / audio out"),
-        ("T / F / y", "sleep / xfade / rg"),
-        ("N", "desktop notify"),
-        ("/", "fuzzy search"),
-        ("o", "browse folders"),
-        ("P", "playlists (i/e m3u)"),
-        ("t", "themes & colors"),
-        ("H / ? / q", "home / help / quit"),
+    let sections: &[(&str, &[(&str, &str)])] = &[
+        (
+            "Playback",
+            &[
+                ("Enter / 2x", "play selected track"),
+                ("Space / x", "play-pause / stop"),
+                ("h/l, ←/→", "seek -5s / +5s"),
+                ("n / p", "next / previous track"),
+                ("+ / - / m", "volume up/down / mute"),
+                ("[ / ]", "playback rate -/+"),
+                ("s / r / b", "shuffle / repeat / A–B loop"),
+            ],
+        ),
+        (
+            "Queue & Library",
+            &[
+                ("j/k, ↑/↓", "move selection (g / G top/end)"),
+                ("Q / Tab", "toggle queue drawer"),
+                ("a / A / d / C", "add / play next / remove / clear"),
+                ("J / K", "reorder queue item"),
+                ("1..6", "all / artists / albums / genres / fav / history"),
+                ("S / R / f", "sort / rescan / toggle favorite"),
+                ("/", "fuzzy search (artist & title, live watched)"),
+            ],
+        ),
+        (
+            "Zen & Lyrics",
+            &[
+                ("z", "Zen view (opens what-to-show menu)"),
+                ("L", "toggle lyrics (inline in Zen)"),
+                ("o / p / r", "in lyrics: online on/off / provider / refetch"),
+                ("v / V", "toggle visualizer / cycle FPS (30/45/60)"),
+            ],
+        ),
+        (
+            "Audio & Themes",
+            &[
+                ("e / D", "5-band equalizer / audio output device"),
+                ("T / F / y", "sleep timer / crossfade / ReplayGain"),
+                ("t / M", "themes menu / Chameleon cover-art theme"),
+                ("i / E / N", "track info / edit tags / notifications"),
+            ],
+        ),
+        (
+            "Vim : & App",
+            &[
+                (":", "floating command bar (Tab / ↑↓ history)"),
+                ("Ctrl+P", "command palette"),
+                ("o / P / H", "folder browser / playlists / home"),
+                (":reset", "two-step reset & delete all cache/data"),
+                ("? / q", "help / quit"),
+            ],
+        ),
     ];
 
-    let two_col = popup_w >= 68;
-    let mut lines = Vec::new();
-    if two_col {
-        for i in 0..left.len() {
-            let (lk, ld) = left[i];
-            let (rk, rd) = right[i];
-            lines.push(Line::from(vec![
-                Span::styled(format!("  {lk:<11}"), Style::default().fg(state.theme.c_accent())),
-                Span::styled(
-                    format!("{ld:<23}"),
-                    Style::default()
-                        .fg(state.theme.c_ink_primary())
-                        .add_modifier(Modifier::ITALIC),
-                ),
-                Span::styled(format!("{rk:<10}"), Style::default().fg(state.theme.c_accent())),
-                Span::styled(
-                    rd,
-                    Style::default()
-                        .fg(state.theme.c_ink_primary())
-                        .add_modifier(Modifier::ITALIC),
-                ),
-            ]));
+    let mut lines: Vec<Line> = Vec::new();
+    for (idx, (heading, rows)) in sections.iter().enumerate() {
+        if idx > 0 {
+            lines.push(Line::from(""));
         }
-    } else {
-        for (k, d) in left.iter().chain(right.iter()) {
+        lines.push(Line::from(Span::styled(
+            format!("  {heading}"),
+            Style::default()
+                .fg(state.theme.c_secondary())
+                .add_modifier(Modifier::BOLD | Modifier::ITALIC),
+        )));
+        for &(k, d) in *rows {
             lines.push(Line::from(vec![
-                Span::styled(format!("  {k:<12}"), Style::default().fg(state.theme.c_accent())),
+                Span::styled(format!("    {k:<15}"), Style::default().fg(state.theme.c_accent())),
                 Span::styled(
-                    *d,
+                    d,
                     Style::default()
                         .fg(state.theme.c_ink_primary())
                         .add_modifier(Modifier::ITALIC),
@@ -2817,24 +3098,43 @@ fn render_help_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) {
         }
     }
 
-    let popup = Paragraph::new(lines).block(
-        Block::default()
-            .title(Span::styled(
-                " keys ",
-                Style::default()
-                    .fg(state.theme.c_accent())
-                    .add_modifier(Modifier::ITALIC),
-            ))
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(state.theme.c_accent()))
-            .padding(Padding::vertical(1)),
-    );
+    let inner_h = popup_h.saturating_sub(4) as usize;
+    let max_scroll = lines.len().saturating_sub(inner_h);
+    state.help_scroll = state.help_scroll.min(max_scroll);
+
+    let popup = Paragraph::new(lines)
+        .scroll((state.help_scroll as u16, 0))
+        .block(
+            Block::default()
+                .title(Span::styled(
+                    " keys ",
+                    Style::default()
+                        .fg(state.theme.c_accent())
+                        .add_modifier(Modifier::ITALIC),
+                ))
+                .title_bottom(
+                    Line::from(Span::styled(
+                        if max_scroll > 0 {
+                            " j/k scroll · Esc / ? close "
+                        } else {
+                            " Esc / ? close "
+                        },
+                        Style::default()
+                            .fg(state.theme.c_ink_muted())
+                            .add_modifier(Modifier::ITALIC),
+                    ))
+                    .alignment(Alignment::Center),
+                )
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(state.theme.c_accent()))
+                .padding(Padding::vertical(1)),
+        );
     frame.render_widget(popup, rect);
 }
 
 fn render_playlists_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) {
-    let popup_w = 54u16.min(area.width.saturating_sub(4));
+    let popup_w = 62u16.min(area.width.saturating_sub(4));
     let popup_h = 16u16.min(area.height.saturating_sub(4));
     let x = area.x + (area.width.saturating_sub(popup_w)) / 2;
     let y = area.y + (area.height.saturating_sub(popup_h)) / 2;
@@ -2938,7 +3238,10 @@ fn render_playlists_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) 
         frame.render_widget(hint, chunks[2]);
     } else {
         let hint = Paragraph::new(Line::from(Span::styled(
-            "enter load · c new · w save · d del · i import · e m3u8",
+            truncate_display_width(
+                "enter load · c new · w save · d del · i import · e m3u8",
+                chunks[1].width as usize,
+            ),
             Style::default()
                 .fg(state.theme.c_ink_muted())
                 .add_modifier(Modifier::ITALIC),
@@ -3043,13 +3346,29 @@ fn render_browser_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) {
                     ),
                 ])),
                 BrowserEntryKind::Parent | BrowserEntryKind::SubDir => {
-                    ListItem::new(Line::from(vec![
+                    let row_w = chunks[2].width as usize;
+                    let count_str = entry
+                        .track_count
+                        .map(|c| format!("{c} "))
+                        .unwrap_or_default();
+                    let label = format!("{}/", entry.name);
+                    let name_w = row_w.saturating_sub(4 + display_width(&count_str));
+                    let mut spans = vec![
                         Span::styled("  ▸ ", Style::default().fg(state.theme.c_accent())),
                         Span::styled(
-                            format!("{}/", entry.name),
+                            pad_to_display_width(&label, name_w),
                             Style::default().fg(state.theme.c_ink_primary()),
                         ),
-                    ]))
+                    ];
+                    if !count_str.is_empty() {
+                        spans.push(Span::styled(
+                            count_str,
+                            Style::default()
+                                .fg(state.theme.c_ink_muted())
+                                .add_modifier(Modifier::ITALIC),
+                        ));
+                    }
+                    ListItem::new(Line::from(spans))
                 }
             })
             .collect()
@@ -3066,7 +3385,7 @@ fn render_browser_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) {
 
 
 fn render_themes_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) {
-    let popup_w = 56u16.min(area.width.saturating_sub(4));
+    let popup_w = 68u16.min(area.width.saturating_sub(4));
     let popup_h = 20u16.min(area.height.saturating_sub(4));
     let x = area.x + (area.width.saturating_sub(popup_w)) / 2;
     let y = area.y + (area.height.saturating_sub(popup_h)) / 2;
@@ -3079,7 +3398,7 @@ fn render_themes_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) {
     let title = if customizing {
         format!(" customize · {} ", state.theme.name)
     } else {
-        " themes ".to_string()
+        format!(" themes · {} ", state.theme_presets.len())
     };
     let outer = Block::default()
         .title(Span::styled(
@@ -3100,6 +3419,7 @@ fn render_themes_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) {
     }
 
     let editing_hex = state.mode == InputMode::ThemeHexEdit;
+    state.theme_tab_rects.clear();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints(if editing_hex {
@@ -3108,12 +3428,19 @@ fn render_themes_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) {
                 Constraint::Length(1),
                 Constraint::Length(1),
             ]
-        } else {
+        } else if customizing {
             vec![Constraint::Min(1), Constraint::Length(1)]
+        } else {
+            vec![
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(1),
+                Constraint::Length(1),
+            ]
         })
         .split(inner);
 
-    state.layout.overlay_list_inner = chunks[0];
+    state.layout.overlay_list_inner = if customizing { chunks[0] } else { chunks[2] };
 
     if customizing {
         let items: Vec<ListItem> = THEME_SLOTS
@@ -3172,7 +3499,10 @@ fn render_themes_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) {
         } else {
             frame.render_widget(
                 Paragraph::new(Span::styled(
-                    "←→ hue  ·  +/- light  ·  enter hex  ·  esc done",
+                    truncate_display_width(
+                        "←→ hue · +/- light · enter hex · esc done",
+                        chunks[1].width as usize,
+                    ),
                     Style::default()
                         .fg(state.theme.c_ink_muted())
                         .add_modifier(Modifier::ITALIC),
@@ -3181,9 +3511,71 @@ fn render_themes_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) {
             );
         }
     } else {
-        let items: Vec<ListItem> = state
-            .theme_presets
+        // Category tab bar.
+        let tab_area = chunks[0];
+        let full_labels: Vec<String> = ThemeCategory::ALL
             .iter()
+            .map(|&cat| {
+                let count = state
+                    .theme_presets
+                    .iter()
+                    .filter(|p| cat == ThemeCategory::All || Theme::category_of(&p.name) == cat)
+                    .count();
+                format!("{} ({count})", cat.label())
+            })
+            .collect();
+        let full_w: usize = full_labels
+            .iter()
+            .map(|s| display_width(s))
+            .sum::<usize>()
+            + 3 * (ThemeCategory::ALL.len().saturating_sub(1));
+        let show_counts = full_w <= tab_area.width as usize;
+        let mut x_cur = tab_area.x;
+        let mut tab_spans: Vec<Span> = Vec::new();
+        for (ti, &cat) in ThemeCategory::ALL.iter().enumerate() {
+            if ti > 0 {
+                tab_spans.push(Span::styled(" · ", Style::default().fg(state.theme.c_border())));
+                x_cur = x_cur.saturating_add(3);
+            }
+            let text = if show_counts {
+                full_labels[ti].clone()
+            } else {
+                cat.label().to_string()
+            };
+            let tw = display_width(&text) as u16;
+            let active = cat == state.theme_category;
+            tab_spans.push(Span::styled(
+                text,
+                Style::default()
+                    .fg(if active {
+                        state.theme.c_accent()
+                    } else {
+                        state.theme.c_ink_muted()
+                    })
+                    .add_modifier(if active {
+                        Modifier::BOLD | Modifier::ITALIC
+                    } else {
+                        Modifier::ITALIC
+                    }),
+            ));
+            state
+                .theme_tab_rects
+                .push((cat, Rect::new(x_cur, tab_area.y, tw, 1)));
+            x_cur = x_cur.saturating_add(tw);
+        }
+        frame.render_widget(Paragraph::new(Line::from(tab_spans)), tab_area);
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                "─".repeat(chunks[1].width as usize),
+                Style::default().fg(state.theme.c_border()),
+            )),
+            chunks[1],
+        );
+
+        let items: Vec<ListItem> = state
+            .theme_filtered
+            .iter()
+            .filter_map(|&idx| state.theme_presets.get(idx))
             .map(|preset| {
                 let is_active = state.theme.name == preset.name;
                 let marker = if is_active { "▸ " } else { "  " };
@@ -3216,16 +3608,19 @@ fn render_themes_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) {
                 .bg(state.theme.c_selected_bg())
                 .add_modifier(Modifier::BOLD),
         );
-        frame.render_stateful_widget(list, chunks[0], &mut state.theme_state);
+        frame.render_stateful_widget(list, chunks[2], &mut state.theme_state);
 
         frame.render_widget(
             Paragraph::new(Span::styled(
-                "enter apply  ·  c customize  ·  esc cancel",
+                truncate_display_width(
+                    "←→ tab · enter apply · c customize · esc cancel",
+                    chunks[3].width as usize,
+                ),
                 Style::default()
                     .fg(state.theme.c_ink_muted())
                     .add_modifier(Modifier::ITALIC),
             )),
-            chunks[1],
+            chunks[3],
         );
     }
 }
@@ -3380,30 +3775,49 @@ fn render_track_info_overlay(
     );
 }
 
-fn render_lyrics_overlay(
+fn compute_lyrics_pane_width(state: &UiState, total_w: u16) -> u16 {
+    let desired = if let Some(lyrics) = &state.lyrics {
+        let mut widths: Vec<usize> = lyrics
+            .lines
+            .iter()
+            .map(|l| display_width(l.text.trim()))
+            .filter(|&w| w > 0)
+            .collect();
+        if widths.is_empty() {
+            28
+        } else {
+            widths.sort_unstable();
+            let p90_idx = (widths.len() * 9 / 10).min(widths.len() - 1);
+            (widths[p90_idx] + 6).clamp(24, 44) as u16
+        }
+    } else {
+        30
+    };
+    let max_pct = if state.show_queue { 32 } else { 38 };
+    let cap = (total_w * max_pct / 100).max(20);
+    desired.min(cap).max(20)
+}
+
+fn render_lyrics_pane(
     frame: &mut Frame,
     area: Rect,
     state: &mut UiState,
     player: &Player,
 ) {
-    let popup_w = 64u16.min(area.width.saturating_sub(4));
-    let popup_h = 22u16.min(area.height.saturating_sub(4));
-    let x = area.x + (area.width.saturating_sub(popup_w)) / 2;
-    let y = area.y + (area.height.saturating_sub(popup_h)) / 2;
-    let rect = Rect::new(x, y, popup_w, popup_h);
-    state.layout.overlay_rect = rect;
-    frame.render_widget(Clear, rect);
+    state.layout.lyrics_pane_rect = area;
 
     let title = match &state.lyrics {
         Some(l) if l.synced => format!(" lyrics · {} ", l.source),
-        Some(l) => format!(" lyrics · {} (unsynced) ", l.source),
+        Some(l) => format!(" lyrics · {} ", l.source),
         None => " lyrics ".to_string(),
     };
-    let online_label = if state.online_lyrics { "on" } else { "off" };
-    let bottom_hint = format!(
-        " o online:{online_label} · p {} · r fetch · v viz ",
-        state.lyrics_provider.label()
-    );
+    let raw_hint = if state.online_lyrics {
+        format!(" {} · L hide ", state.lyrics_provider.label())
+    } else {
+        " local · :lyrics online ".to_string()
+    };
+    let bottom_hint = truncate_display_width(&raw_hint, area.width.saturating_sub(4) as usize);
+
     let outer = Block::default()
         .title(Span::styled(
             title,
@@ -3418,68 +3832,41 @@ fn render_lyrics_overlay(
                     .fg(state.theme.c_ink_muted())
                     .add_modifier(Modifier::ITALIC),
             ))
-            .alignment(Alignment::Center),
+            .alignment(Alignment::Right),
         )
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(state.theme.c_accent()))
-        .padding(Padding::horizontal(2));
-    let inner = outer.inner(rect);
-    frame.render_widget(outer, rect);
+        .border_style(Style::default().fg(state.theme.c_border()))
+        .padding(Padding::horizontal(1));
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
 
-    let (lyrics_area, viz_area) = if state.show_visualizer && inner.height >= 10 {
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Min(5),
-                Constraint::Length(1),
-                Constraint::Length(4),
-            ])
-            .split(inner);
-        (chunks[0], Some(chunks[2]))
-    } else {
-        (inner, None)
-    };
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
 
     if let Some(lyrics) = &state.lyrics {
         let active = lyrics.active_line_index(player.position());
-        let vh = lyrics_area.height as usize;
-        let start = if let Some(act) = active {
-            act.saturating_sub(vh / 2)
-        } else {
-            state.lyrics_scroll.min(lyrics.lines.len().saturating_sub(vh))
-        };
-
-        let lines: Vec<Line> = lyrics
-            .lines
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(vh)
-            .map(|(idx, line)| {
-                let is_act = active == Some(idx);
-                let style = if is_act {
-                    Style::default()
-                        .fg(state.theme.c_accent())
-                        .add_modifier(Modifier::BOLD | Modifier::ITALIC)
-                } else {
-                    Style::default().fg(state.theme.c_ink_muted())
-                };
-                Line::from(Span::styled(
-                    truncate_display_width(&line.text, lyrics_area.width as usize),
-                    style,
-                ))
-            })
-            .collect();
-        frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), lyrics_area);
+        let vh = inner.height as usize;
+        let lines = build_lyrics_display_lines(
+            lyrics,
+            active,
+            inner.width as usize,
+            vh,
+            state.lyrics_scroll,
+            &state.theme,
+        );
+        frame.render_widget(Paragraph::new(lines), inner);
     } else {
         let empty_msg = if state.lyrics_loading {
             format!("fetching lyrics ({})…", state.lyrics_provider.label())
         } else if state.online_lyrics {
-            "no lyrics found · press p to switch provider or r to retry".to_string()
+            "no lyrics found · :lyrics fetch".to_string()
         } else {
-            "no local .lrc or embedded lyrics · press o to enable online lyrics".to_string()
+            "no local lyrics · :lyrics online on".to_string()
         };
+        let top_y = inner.y + inner.height.saturating_sub(2) / 2;
+        let msg_rect = Rect::new(inner.x, top_y, inner.width, inner.height.saturating_sub(top_y - inner.y));
         frame.render_widget(
             Paragraph::new(empty_msg)
                 .alignment(Alignment::Center)
@@ -3493,12 +3880,8 @@ fn render_lyrics_overlay(
                         })
                         .add_modifier(Modifier::ITALIC),
                 ),
-            lyrics_area,
+            msg_rect,
         );
-    }
-
-    if let Some(v_rect) = viz_area {
-        render_visualizer_content(frame, v_rect, state);
     }
 }
 
@@ -4237,21 +4620,25 @@ mod tests {
                 name: "open this folder".to_string(),
                 path: PathBuf::from("/home"),
                 kind: BrowserEntryKind::OpenCurrent,
+                track_count: None,
             },
             BrowserEntry {
                 name: "..".to_string(),
                 path: PathBuf::from("/"),
                 kind: BrowserEntryKind::Parent,
+                track_count: None,
             },
             BrowserEntry {
                 name: "Music".to_string(),
                 path: PathBuf::from("/home/Music"),
                 kind: BrowserEntryKind::SubDir,
+                track_count: Some(12),
             },
             BrowserEntry {
                 name: "Downloads".to_string(),
                 path: PathBuf::from("/home/Downloads"),
                 kind: BrowserEntryKind::SubDir,
+                track_count: None,
             },
         ];
         state.update_browser_filter();
@@ -4307,7 +4694,6 @@ mod tests {
             (90, 24, Screen::Home, false, false, InputMode::Themes),
             (90, 24, Screen::Home, false, false, InputMode::ThemeCustom),
             (90, 24, Screen::Player, false, false, InputMode::TrackInfo),
-            (90, 24, Screen::Player, false, false, InputMode::Lyrics),
             (90, 24, Screen::Player, false, false, InputMode::Equalizer),
             (90, 24, Screen::Player, false, false, InputMode::AudioDevices),
             (90, 24, Screen::Player, false, false, InputMode::TagEdit),
@@ -4332,5 +4718,21 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn wrap_text_lines_and_highlight_spans_work() {
+        let wrapped = wrap_text_lines("That is the way everyday goes", 12);
+        assert!(wrapped.len() >= 3);
+        for line in &wrapped {
+            assert!(display_width(line) <= 12);
+        }
+
+        let base = Style::default().fg(Color::White);
+        let hit = Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+        let spans = highlight_padded_spans("Pink + White", 15, "pink", base, hit);
+        assert!(spans.iter().any(|s| s.style == hit && s.content.as_ref() == "Pink"));
+        let joined: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(display_width(&joined), 15);
     }
 }

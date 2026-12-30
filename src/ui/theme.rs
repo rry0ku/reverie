@@ -1,4 +1,4 @@
-//! Customizable color themes with 24 curated presets, RGB/HSL nudging, hex editing, and persistence.
+//! Customizable color themes with 90 categorized presets (Solid, Classics, Retro, Aesthetic), RGB/HSL nudging, hex editing, and persistence.
 
 use std::fs;
 use std::path::Path;
@@ -18,6 +18,57 @@ pub const THEME_SLOTS: &[&str] = &[
     "selected bg",
     "hover bg",
 ];
+
+/// Category grouping shown as tabs in the Themes menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemeCategory {
+    #[default]
+    All,
+    Solid,
+    Classics,
+    Retro,
+    Aesthetic,
+}
+
+impl ThemeCategory {
+    pub const ALL: [ThemeCategory; 5] = [
+        Self::All,
+        Self::Solid,
+        Self::Classics,
+        Self::Retro,
+        Self::Aesthetic,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Solid => "Solid",
+            Self::Classics => "Classics",
+            Self::Retro => "Retro",
+            Self::Aesthetic => "Aesthetic",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::Solid,
+            Self::Solid => Self::Classics,
+            Self::Classics => Self::Retro,
+            Self::Retro => Self::Aesthetic,
+            Self::Aesthetic => Self::All,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::All => Self::Aesthetic,
+            Self::Solid => Self::All,
+            Self::Classics => Self::Solid,
+            Self::Retro => Self::Classics,
+            Self::Aesthetic => Self::Retro,
+        }
+    }
+}
 
 /// Complete customizable color palette for `reverie`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -56,7 +107,116 @@ impl Theme {
         }
     }
 
-    /// Returns 24 curated built-in color schemes.
+    pub fn category_of(name: &str) -> ThemeCategory {
+        if name.starts_with("Pure ") {
+            ThemeCategory::Solid
+        } else if matches!(
+            name,
+            "Synthwave '84"
+                | "Cyberpunk"
+                | "Outrun"
+                | "Vaporwave"
+                | "Laserwave"
+                | "Miami Vice"
+                | "Matrix"
+                | "Phosphor Green"
+                | "Phosphor Amber"
+                | "Game Boy"
+                | "Commodore 64"
+                | "Tron Legacy"
+                | "Blade Runner"
+                | "Hotline"
+        ) {
+            ThemeCategory::Retro
+        } else if matches!(
+            name,
+            "Glacier"
+                | "Sakura"
+                | "Amber Tape"
+                | "Monochrome"
+                | "Midnight Violet"
+                | "Matcha"
+                | "Crimson Dusk"
+                | "Cyber Cyan"
+                | "Aurora"
+                | "Oceanic"
+                | "Forest Moss"
+                | "Desert Sand"
+                | "Lavender Mist"
+                | "Peach Fuzz"
+                | "Espresso"
+                | "Velvet Wine"
+                | "Sunset Glow"
+                | "Obsidian Gold"
+        ) {
+            ThemeCategory::Aesthetic
+        } else {
+            ThemeCategory::Classics
+        }
+    }
+
+    fn mix(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
+        let ch = |x: u8, y: u8| {
+            (x as f32 + (y as f32 - x as f32) * t)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        (ch(a.0, b.0), ch(a.1, b.1), ch(a.2, b.2))
+    }
+
+    fn palette(
+        name: &str,
+        accent: (u8, u8, u8),
+        secondary: (u8, u8, u8),
+        tertiary: (u8, u8, u8),
+        ink_primary: (u8, u8, u8),
+    ) -> Self {
+        let dark = (14, 14, 18);
+        let ink_soft = Self::mix(ink_primary, accent, 0.14);
+        let ink_muted = Self::mix((112, 116, 128), accent, 0.18);
+        let border = Self::mix(dark, accent, 0.36);
+        let selected_bg = Self::mix(dark, accent, 0.22);
+        let hover_bg = Self::mix(dark, accent, 0.14);
+        Self {
+            name: name.into(),
+            ink_primary,
+            ink_soft,
+            ink_muted,
+            accent,
+            secondary,
+            tertiary,
+            border,
+            selected_bg,
+            hover_bg,
+        }
+    }
+
+    fn solid(name: &str, accent: (u8, u8, u8)) -> Self {
+        let white = (250, 250, 252);
+        let dark = (14, 14, 16);
+        let secondary = Self::mix(accent, white, 0.25);
+        let tertiary = Self::mix(accent, white, 0.45);
+        let ink_primary = Self::mix(white, accent, 0.08);
+        let ink_soft = Self::mix((186, 186, 192), accent, 0.14);
+        let ink_muted = Self::mix((122, 122, 130), accent, 0.18);
+        let border = Self::mix(dark, accent, 0.38);
+        let selected_bg = Self::mix(dark, accent, 0.22);
+        let hover_bg = Self::mix(dark, accent, 0.14);
+        Self {
+            name: name.into(),
+            ink_primary,
+            ink_soft,
+            ink_muted,
+            accent,
+            secondary,
+            tertiary,
+            border,
+            selected_bg,
+            hover_bg,
+        }
+    }
+
+    /// Returns 90 categorized built-in color schemes (Solid, Classics, Retro, Aesthetic).
     pub fn presets() -> Vec<Self> {
         vec![
             Self::glacier(),
@@ -336,6 +496,76 @@ impl Theme {
                 selected_bg: (22, 52, 60),
                 hover_bg: (16, 38, 46),
             },
+            // Pure Solid color themes
+            Self::solid("Pure Red", (255, 59, 59)),
+            Self::solid("Pure Crimson", (228, 38, 78)),
+            Self::solid("Pure Coral", (255, 112, 92)),
+            Self::solid("Pure Orange", (255, 138, 36)),
+            Self::solid("Pure Amber", (255, 184, 36)),
+            Self::solid("Pure Yellow", (255, 224, 48)),
+            Self::solid("Pure Lime", (154, 240, 48)),
+            Self::solid("Pure Green", (52, 224, 104)),
+            Self::solid("Pure Emerald", (28, 208, 148)),
+            Self::solid("Pure Teal", (36, 212, 204)),
+            Self::solid("Pure Cyan", (48, 228, 255)),
+            Self::solid("Pure Sky", (72, 180, 255)),
+            Self::solid("Pure Blue", (64, 136, 255)),
+            Self::solid("Pure Indigo", (124, 112, 255)),
+            Self::solid("Pure Purple", (178, 96, 255)),
+            Self::solid("Pure Pink", (255, 92, 188)),
+            Self::solid("Pure Magenta", (255, 56, 224)),
+            Self::solid("Pure White", (255, 255, 255)),
+            // More classic editor & terminal palettes
+            Self::palette("Tokyo Night Moon", (130, 170, 255), (192, 153, 255), (134, 225, 252), (200, 211, 245)),
+            Self::palette("Kanagawa Dragon", (196, 178, 138), (138, 154, 123), (148, 159, 179), (197, 201, 197)),
+            Self::palette("Gruvbox Material", (231, 138, 78), (216, 166, 87), (169, 182, 101), (212, 190, 152)),
+            Self::palette("Nightfox", (113, 156, 214), (157, 121, 214), (99, 205, 207), (205, 206, 207)),
+            Self::palette("Carbonfox", (120, 169, 255), (190, 149, 255), (51, 177, 255), (242, 244, 248)),
+            Self::palette("Duskfox", (235, 150, 146), (196, 167, 231), (156, 207, 216), (224, 222, 244)),
+            Self::palette("Terafox", (232, 131, 136), (122, 164, 161), (235, 200, 141), (230, 225, 220)),
+            Self::palette("Nordfox", (136, 192, 208), (180, 142, 173), (163, 190, 140), (205, 206, 207)),
+            Self::palette("Palenight", (130, 170, 255), (199, 146, 234), (137, 221, 255), (191, 199, 213)),
+            Self::palette("Material Ocean", (130, 170, 255), (199, 146, 234), (195, 232, 141), (166, 172, 205)),
+            Self::palette("Horizon", (233, 86, 120), (250, 171, 121), (37, 178, 188), (213, 216, 218)),
+            Self::palette("Cobalt2", (255, 198, 0), (0, 136, 255), (158, 255, 255), (255, 255, 255)),
+            Self::palette("Ayu Dark", (255, 180, 84), (57, 186, 230), (170, 217, 76), (191, 189, 182)),
+            Self::palette("Sonokai", (252, 93, 124), (118, 204, 224), (158, 214, 114), (226, 226, 227)),
+            Self::palette("Moonfly", (128, 160, 255), (207, 135, 232), (121, 218, 200), (189, 189, 189)),
+            Self::palette("Nightfly", (130, 170, 255), (199, 146, 234), (127, 219, 202), (195, 204, 220)),
+            Self::palette("Oxocarbon", (120, 169, 255), (255, 126, 182), (66, 190, 101), (242, 244, 248)),
+            Self::palette("Vesper", (255, 199, 153), (153, 255, 228), (184, 184, 184), (255, 255, 255)),
+            Self::palette("Poimandres", (93, 228, 199), (173, 215, 255), (250, 228, 252), (228, 240, 251)),
+            Self::palette("Snazzy", (255, 92, 87), (87, 199, 255), (90, 247, 142), (239, 240, 235)),
+            Self::palette("Doom One", (81, 175, 239), (198, 120, 221), (152, 190, 101), (187, 194, 207)),
+            Self::palette("Zenburn", (240, 223, 175), (204, 147, 147), (127, 159, 127), (220, 220, 204)),
+            Self::palette("Iceberg", (132, 160, 198), (160, 147, 199), (137, 184, 194), (198, 200, 209)),
+            Self::palette("Tomorrow Night", (129, 162, 190), (178, 148, 187), (181, 189, 104), (197, 200, 198)),
+            // Retro & Synth palettes
+            Self::palette("Synthwave '84", (255, 126, 219), (54, 249, 246), (254, 222, 93), (255, 255, 255)),
+            Self::palette("Cyberpunk", (252, 238, 10), (0, 240, 255), (255, 0, 110), (242, 245, 248)),
+            Self::palette("Outrun", (255, 106, 213), (199, 116, 232), (148, 208, 255), (244, 236, 255)),
+            Self::palette("Vaporwave", (255, 113, 206), (1, 205, 254), (5, 255, 161), (245, 240, 255)),
+            Self::palette("Laserwave", (235, 100, 185), (64, 180, 196), (180, 220, 220), (224, 224, 236)),
+            Self::palette("Miami Vice", (0, 224, 232), (255, 105, 180), (255, 215, 120), (240, 250, 252)),
+            Self::palette("Matrix", (0, 255, 65), (88, 214, 104), (160, 255, 180), (208, 255, 216)),
+            Self::palette("Phosphor Green", (72, 240, 120), (140, 255, 160), (40, 190, 90), (200, 255, 212)),
+            Self::palette("Phosphor Amber", (255, 176, 0), (255, 208, 96), (220, 130, 0), (255, 236, 188)),
+            Self::palette("Game Boy", (155, 188, 15), (139, 172, 15), (188, 212, 72), (220, 236, 172)),
+            Self::palette("Commodore 64", (120, 110, 220), (160, 150, 255), (120, 200, 255), (218, 216, 255)),
+            Self::palette("Tron Legacy", (111, 195, 223), (223, 116, 12), (160, 228, 255), (224, 244, 252)),
+            Self::palette("Blade Runner", (255, 140, 48), (64, 196, 218), (240, 200, 110), (244, 232, 216)),
+            Self::palette("Hotline", (255, 80, 160), (255, 180, 64), (72, 228, 228), (255, 238, 248)),
+            // More Aesthetic & Nature palettes
+            Self::palette("Aurora", (104, 232, 188), (120, 180, 255), (186, 140, 255), (224, 244, 240)),
+            Self::palette("Oceanic", (78, 186, 214), (112, 216, 196), (140, 168, 232), (218, 236, 244)),
+            Self::palette("Forest Moss", (134, 194, 118), (184, 204, 134), (104, 168, 140), (222, 232, 214)),
+            Self::palette("Desert Sand", (218, 178, 124), (204, 138, 104), (178, 192, 142), (238, 228, 210)),
+            Self::palette("Lavender Mist", (184, 164, 238), (218, 168, 224), (148, 194, 236), (234, 228, 246)),
+            Self::palette("Peach Fuzz", (255, 182, 152), (248, 148, 164), (252, 216, 156), (248, 234, 228)),
+            Self::palette("Espresso", (198, 154, 116), (218, 182, 144), (156, 134, 114), (236, 224, 210)),
+            Self::palette("Velvet Wine", (198, 96, 124), (224, 142, 148), (168, 122, 164), (240, 224, 228)),
+            Self::palette("Sunset Glow", (255, 132, 104), (255, 184, 108), (218, 124, 184), (248, 232, 224)),
+            Self::palette("Obsidian Gold", (228, 192, 98), (196, 168, 108), (244, 222, 156), (240, 236, 226)),
         ]
     }
 
@@ -567,11 +797,15 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn all_24_presets_have_unique_names() {
+    fn all_presets_have_unique_names_and_categories() {
         let presets = Theme::presets();
-        assert_eq!(presets.len(), 24);
+        assert_eq!(presets.len(), 90);
         let names: HashSet<&str> = presets.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names.len(), 24);
+        assert_eq!(names.len(), 90);
+        assert!(presets.iter().any(|t| Theme::category_of(&t.name) == ThemeCategory::Solid));
+        assert!(presets.iter().any(|t| Theme::category_of(&t.name) == ThemeCategory::Classics));
+        assert!(presets.iter().any(|t| Theme::category_of(&t.name) == ThemeCategory::Retro));
+        assert!(presets.iter().any(|t| Theme::category_of(&t.name) == ThemeCategory::Aesthetic));
     }
 
     #[test]
