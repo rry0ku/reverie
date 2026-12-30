@@ -184,3 +184,7 @@ If a D-Bus session bus is unavailable, `reverie` continues running normally with
 ```bash
 cargo test
 ```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
