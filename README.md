@@ -46,6 +46,8 @@ Local-first, zero telemetry — stays completely offline unless you explicitly e
 
 ![Library, Visualizer & Now Playing](screenshots/player.png)
 
+![Zen View — Cover Art & Synced Lyrics](screenshots/zen.png)
+
 | 90 Themes & Customizer | Folder Browser |
 | --- | --- |
 | ![90 Themes & Customizer](screenshots/themes.png) | ![Folder Browser](screenshots/browser.png) |
