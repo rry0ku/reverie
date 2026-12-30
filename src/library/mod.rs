@@ -134,6 +134,12 @@ impl Library {
 
         sort_tracks(&mut tracks);
 
+        let before_len = cache.entries.len();
+        cache.entries.retain(|path, _| path.is_file());
+        if cache.entries.len() != before_len {
+            cache_dirty = true;
+        }
+
         if cache_dirty {
             let _ = cache.save(cache_path);
         }
@@ -165,6 +171,12 @@ impl Library {
                     .iter()
                     .any(|root| t.path == *root || t.path.starts_with(root))
                     && t.path.is_file()
+            })
+            .map(|mut t| {
+                if t.cover_art_path.as_deref().is_some_and(|p| !p.is_file()) {
+                    t.cover_art_path = None;
+                }
+                t
             })
             .collect();
         sort_tracks(&mut tracks);
@@ -347,6 +359,44 @@ mod tests {
         let only_a = Library::load_cached_for_paths(&[sub_a], &cache_path);
         assert_eq!(only_a.len(), 1);
         assert!(only_a.tracks()[0].path.ends_with("one.wav"));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn scan_prunes_deleted_files_and_load_cached_clears_missing_cover() -> Result<()> {
+        let dir = unique_tmp_dir("reverie_prune_test");
+        fs::create_dir_all(&dir)?;
+        let f1 = dir.join("keep.wav");
+        let f2 = dir.join("gone.wav");
+        fs::write(&f1, b"a")?;
+        fs::write(&f2, b"b")?;
+
+        let cache_path = dir.join("library_index.json");
+        let cover_dir = dir.join("covers");
+        let lib = Library::scan_paths(&[dir.clone()], &cache_path, &cover_dir)?;
+        assert_eq!(lib.len(), 2);
+
+        // Inject a missing cover path into the cache for keep.wav, then remove gone.wav.
+        let mut cache = LibraryCache::load(&cache_path);
+        let missing_cover = cover_dir.join("missing.jpg");
+        if let Some(entry) = cache.entries.get_mut(&f1) {
+            entry.cover_art_path = Some(missing_cover);
+        }
+        cache.save(&cache_path)?;
+        fs::remove_file(&f2)?;
+
+        let cached_only = Library::load_cached_for_paths(&[dir.clone()], &cache_path);
+        assert_eq!(cached_only.len(), 1);
+        assert!(cached_only.tracks()[0].cover_art_path.is_none());
+
+        let rescanned = Library::scan_paths(&[dir.clone()], &cache_path, &cover_dir)?;
+        assert_eq!(rescanned.len(), 1);
+        let pruned_cache = LibraryCache::load(&cache_path);
+        assert_eq!(pruned_cache.entries.len(), 1);
+        assert!(pruned_cache.entries.contains_key(&f1));
+        assert!(!pruned_cache.entries.contains_key(&f2));
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

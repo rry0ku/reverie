@@ -5,7 +5,7 @@ pub mod session;
 pub mod settings;
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn xdg_dir(env_var: &str, home_fallback: &str, tmp_fallback: &str) -> PathBuf {
     if let Some(dir) = env::var_os(env_var).filter(|v| !v.is_empty()) {
@@ -41,12 +41,33 @@ pub fn library_cache_path() -> PathBuf {
     cache_dir().join("library_index.json")
 }
 
+/// Reboot-cleared runtime directory (`$XDG_RUNTIME_DIR/reverie`, falling back to `/tmp/reverie-runtime`).
+pub fn runtime_cache_dir() -> PathBuf {
+    if let Some(dir) = env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir).join("reverie");
+    }
+    env::temp_dir().join("reverie-runtime")
+}
+
 pub fn cover_cache_dir() -> PathBuf {
-    cache_dir().join("covers")
+    runtime_cache_dir().join("covers")
 }
 
 pub fn waveform_cache_dir() -> PathBuf {
-    cache_dir().join("waveforms")
+    runtime_cache_dir().join("waveforms")
+}
+
+fn cleanup_legacy_dir(legacy: &Path, current: &Path) {
+    if legacy != current && legacy.exists() {
+        let _ = std::fs::remove_dir_all(legacy);
+    }
+}
+
+/// Removes legacy persistent `covers/` and `waveforms/` caches moved to `runtime_cache_dir()`.
+pub fn cleanup_legacy_caches() {
+    for sub in ["covers", "waveforms"] {
+        cleanup_legacy_dir(&cache_dir().join(sub), &runtime_cache_dir().join(sub));
+    }
 }
 
 pub fn playlists_dir() -> PathBuf {
@@ -80,4 +101,42 @@ pub fn default_music_dir() -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn ephemeral_caches_live_in_runtime_cache_dir() {
+        let rt = runtime_cache_dir();
+        assert_eq!(cover_cache_dir(), rt.join("covers"));
+        assert_eq!(waveform_cache_dir(), rt.join("waveforms"));
+    }
+
+    #[test]
+    fn cleanup_legacy_dir_removes_old_and_keeps_current() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = env::temp_dir().join(format!("reverie_legacy_cleanup_{nanos}"));
+        let legacy = base.join("legacy_covers");
+        let current = base.join("runtime_covers");
+        let _ = std::fs::create_dir_all(&legacy);
+        let _ = std::fs::create_dir_all(&current);
+        let _ = std::fs::write(legacy.join("old.jpg"), b"x");
+        let _ = std::fs::write(current.join("new.jpg"), b"y");
+
+        cleanup_legacy_dir(&legacy, &current);
+        assert!(!legacy.exists());
+        assert!(current.exists());
+
+        // Calling with identical paths must be a no-op.
+        cleanup_legacy_dir(&current, &current);
+        assert!(current.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

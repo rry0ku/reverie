@@ -159,7 +159,7 @@ If a D-Bus session bus is unavailable, `reverie` continues running normally with
 - Config & keybindings: `$XDG_CONFIG_HOME/reverie/config.json`
 - Theme config: `$XDG_CONFIG_HOME/reverie/theme.json`
 - Library index cache: `$XDG_CACHE_HOME/reverie/library_index.json`
-- Extracted cover art: `$XDG_CACHE_HOME/reverie/covers/`
+- Ephemeral cover art & waveform cache (auto-cleared on reboot): `$XDG_RUNTIME_DIR/reverie/{covers,waveforms}/` (fallback: `/tmp/reverie-runtime/`)
 - Saved playlists & M3U8 exports: `$XDG_DATA_HOME/reverie/playlists/`
 - Favorites: `$XDG_DATA_HOME/reverie/favorites.json`
 - Play history: `$XDG_DATA_HOME/reverie/history.json`

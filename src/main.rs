@@ -2565,6 +2565,7 @@ fn main() -> Result<()> {
         PathBuf,
         std::sync::mpsc::Receiver<Option<((u8, u8, u8), (u8, u8, u8))>>,
     )> = None;
+    config::cleanup_legacy_caches();
     let mut waveform_loader = WaveformLoader::new(config::waveform_cache_dir());
 
     if !initial_paths.is_empty() {
