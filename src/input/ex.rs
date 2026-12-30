@@ -1,6 +1,6 @@
 //! Vim-style `:` Ex-command parser and fuzzy completion engine.
 
-use crate::config::settings::ReplayGainMode;
+use crate::config::settings::{LyricsProvider, ReplayGainMode};
 use crate::library::search::fuzzy_score;
 use crate::player::RepeatMode;
 use crate::ui::{LibraryView, SortMode};
@@ -43,7 +43,6 @@ pub enum ExCommand {
     Zen,
     VizToggle,
     VizFps(Option<u32>),
-    Waveform,
     Chameleon,
     EqOpen,
     EqPreset(String),
@@ -66,6 +65,10 @@ pub enum ExCommand {
     Home,
     Help,
     Lyrics,
+    LyricsOnline(Option<bool>),
+    LyricsProvider(LyricsProvider),
+    LyricsFetch,
+    LyricsVisualizer,
     TrackInfo,
     TagEdit,
     Browse,
@@ -234,7 +237,6 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, String> {
                 _ => Err("usage: :viz [fps <n>]".to_string()),
             }
         }
-        "wave" | "waveform" => Ok(ExCommand::Waveform),
         "chameleon" | "adaptive" => Ok(ExCommand::Chameleon),
         "eq" | "equalizer" => {
             if rest.is_empty() {
@@ -309,7 +311,21 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, String> {
                 _ => Err("usage: :pl load|save|del <name> | export | import".to_string()),
             }
         }
-        "lyrics" => Ok(ExCommand::Lyrics),
+        "lyrics" => match rest.to_lowercase().as_str() {
+            "" => Ok(ExCommand::Lyrics),
+            "online" => Ok(ExCommand::LyricsOnline(None)),
+            "online on" | "online true" | "on" => Ok(ExCommand::LyricsOnline(Some(true))),
+            "online off" | "online false" | "off" => Ok(ExCommand::LyricsOnline(Some(false))),
+            "fetch" | "refresh" | "reload" => Ok(ExCommand::LyricsFetch),
+            "viz" | "visualizer" => Ok(ExCommand::LyricsVisualizer),
+            other => {
+                let p_arg = other.strip_prefix("provider ").unwrap_or(other).trim();
+                let p = LyricsProvider::from_str_loose(p_arg).ok_or_else(|| {
+                    "usage: :lyrics [online on|off | fetch | auto|better|unison|lyricsplus|kugou|lrclib|ytmusic]".to_string()
+                })?;
+                Ok(ExCommand::LyricsProvider(p))
+            }
+        },
         "info" => Ok(ExCommand::TrackInfo),
         "tag" | "tags" | "edit" => Ok(ExCommand::TagEdit),
         "browse" | "open" => Ok(ExCommand::Browse),
@@ -347,7 +363,6 @@ const BASE_COMMANDS: &[(&str, &str)] = &[
     ("zen", "toggle zen now-playing view"),
     ("viz", "toggle visualizer"),
     ("viz fps 60", "set visualizer fps"),
-    ("wave", "toggle waveform scrubber"),
     ("chameleon", "toggle adaptive cover-art theme"),
     ("eq", "open equalizer"),
     ("rg track", "replaygain off|track|album"),
@@ -362,6 +377,18 @@ const BASE_COMMANDS: &[(&str, &str)] = &[
     ("pl export", "export playlist as .m3u8"),
     ("pl import", "import .m3u/.m3u8 playlists"),
     ("lyrics", "open lyrics viewer"),
+    ("lyrics online", "toggle online lyrics"),
+    ("lyrics online on", "enable online lyrics"),
+    ("lyrics online off", "disable online lyrics"),
+    ("lyrics fetch", "fetch lyrics online now"),
+    ("lyrics viz", "show lyrics with visualizer"),
+    ("lyrics auto", "auto best lyrics provider"),
+    ("lyrics better", "provider · Better Lyrics"),
+    ("lyrics unison", "provider · Unison"),
+    ("lyrics lyricsplus", "provider · LyricsPlus"),
+    ("lyrics kugou", "provider · KuGou"),
+    ("lyrics lrclib", "provider · LRCLIB"),
+    ("lyrics ytmusic", "provider · YouTube Music"),
     ("info", "track info & cover art"),
     ("tag", "edit track tags"),
     ("browse", "browse folders"),
@@ -474,6 +501,18 @@ mod tests {
         );
         assert_eq!(parse_ex_command("reset"), Ok(ExCommand::Reset));
         assert_eq!(parse_ex_command(":wipe"), Ok(ExCommand::Reset));
+        assert_eq!(
+            parse_ex_command("lyrics online on"),
+            Ok(ExCommand::LyricsOnline(Some(true)))
+        );
+        assert_eq!(
+            parse_ex_command("lyrics kugou"),
+            Ok(ExCommand::LyricsProvider(LyricsProvider::KuGou))
+        );
+        assert_eq!(
+            parse_ex_command("lyrics fetch"),
+            Ok(ExCommand::LyricsFetch)
+        );
     }
 
     #[test]

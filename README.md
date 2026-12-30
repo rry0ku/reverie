@@ -13,11 +13,10 @@ Music for the terminal. Fast, local, Vim-inspired, Linux-only.
 - Library views: All (`1`), Artists (`2`), Albums (`3`), Genres (`4`), Favorites (`5`), and Play History (`6`)
 - Sort by artist, title, album, duration, date added, or filename (`S`), plus live rescan (`R`)
 - Favorites (`f` with subtle `♥` indicator), inline tag editor (`E` via `lofty`), and track info popup (`i`) with terminal half-block (`▀`) album art
-- Offline synced `.lrc` / embedded lyrics viewer (`L`)
+- Offline synced `.lrc` / embedded lyrics viewer (`L`) with opt-in online lookup (**Auto** + Better Lyrics, Unison, LyricsPlus, KuGou, LRCLIB, YouTube Music) cached only in runtime memory and cleared on reboot
 - Audio controls: mute (`m`), Play Next (`A`), clear queue (`C`), A–B loop (`b`), sleep timer (`T`), crossfade (`F`), ReplayGain (`y`), 5-band equalizer (`e`), and audio output device switcher (`D`)
 - Adaptive Cover-Art Theming ("Chameleon Mode", `M`) — smoothly tints the TUI to match the playing track's album art
 - Focus / Zen "Now Playing" View (`z`) — big crisp native cover art, synced lyrics, and soft visualizer
-- Real 120-bar Waveform Scrubber (`w`) — cached amplitude envelope via `ffmpeg`, clickable and draggable
 - Vim `:` floating top-center command bar (`noice.nvim` style) — Ex commands with live ghost-completion, dropdown wildmenu, `Tab` completion, and `↑`/`↓` history (all existing keys preserved)
 - Command Palette (`Ctrl+P`) — fuzzy-search every action, theme, EQ preset, and playlist
 - Zero-Latency Startup + Background Scanning — opens instantly from cache with a quiet border spinner
@@ -85,7 +84,7 @@ reverie ~/Music
 | `PageUp` / `PageDown` | Scroll by 10 items |
 | `Q` / `Tab` | Toggle queue drawer (collapsed by default) |
 | `v` / `V` | Toggle FFT visualizer / cycle FPS (`30` / `45` / `60`, default `60`) |
-| `z` / `M` / `w` | Toggle Zen view / Chameleon cover-art theme / waveform scrubber |
+| `z` / `M` | Toggle Zen view / Chameleon cover-art theme |
 | `:` | Open floating Vim command bar (`Tab` complete, `↑`/`↓` history) |
 | `Ctrl+P` | Open Command Palette (fuzzy-search commands, themes, EQ, playlists) |
 | `Enter` | Play selected track |
@@ -123,9 +122,9 @@ Press `:` to open the floating top-center Vim command bar (all regular single-ke
 - **Playback:** `:play`, `:pause`, `:stop`, `:next` (`:n`), `:prev` (`:p`), `:seek +30` / `:seek 1:45`, `:vol 65`, `:rate 0.85`, `:mute`, `:ab`
 - **Queue & Modes:** `:shuffle [on|off]`, `:repeat off|one|all`, `:clear`, `:next-up`
 - **Views & Sorting:** `:all`, `:artists`, `:albums`, `:genres`, `:fav`, `:history`, `:sort artist|title|album|time|recent|file`, `:rescan`
-- **Audio & Visuals:** `:zen`, `:viz`, `:viz fps 60`, `:wave`, `:chameleon`, `:eq [preset]`, `:rg off|track|album`, `:sleep 30m|eot|off`, `:xfade 4`, `:device`
+- **Audio & Visuals:** `:zen`, `:viz`, `:viz fps 60`, `:chameleon`, `:eq [preset]`, `:rg off|track|album`, `:sleep 30m|eot|off`, `:xfade 4`, `:device`
 - **Themes & Playlists:** `:theme [name]`, `:pl load|save|del <name>`, `:pl export`, `:pl import`
-- **App:** `:lyrics`, `:info`, `:tag`, `:browse`, `:reset`, `:home`, `:help` (`:h`), `:q` (`:quit`)
+- **App:** `:lyrics [online on|off | fetch | auto|better|unison|lyricsplus|kugou|lrclib|ytmusic]`, `:info`, `:tag`, `:browse`, `:reset`, `:home`, `:help` (`:h`), `:q` (`:quit`)
 
 ## Mouse Controls
 
@@ -159,7 +158,7 @@ If a D-Bus session bus is unavailable, `reverie` continues running normally with
 - Config & keybindings: `$XDG_CONFIG_HOME/reverie/config.json`
 - Theme config: `$XDG_CONFIG_HOME/reverie/theme.json`
 - Library index cache: `$XDG_CACHE_HOME/reverie/library_index.json`
-- Ephemeral cover art & waveform cache (auto-cleared on reboot): `$XDG_RUNTIME_DIR/reverie/{covers,waveforms}/` (fallback: `/tmp/reverie-runtime/`)
+- Ephemeral cover art & lyrics cache (auto-cleared on reboot): `$XDG_RUNTIME_DIR/reverie/{covers,lyrics}/` (fallback: `/tmp/reverie-runtime/`)
 - Saved playlists & M3U8 exports: `$XDG_DATA_HOME/reverie/playlists/`
 - Favorites: `$XDG_DATA_HOME/reverie/favorites.json`
 - Play history: `$XDG_DATA_HOME/reverie/history.json`

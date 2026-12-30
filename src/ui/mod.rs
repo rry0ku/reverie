@@ -18,7 +18,7 @@ use ratatui::widgets::{
 };
 
 use crate::config::playlists::PlaylistFile;
-use crate::config::settings::HistoryStore;
+use crate::config::settings::{HistoryStore, LyricsProvider};
 use crate::input::{Action, ExSuggestion, InputMode, ex_completions};
 use crate::library::search::fuzzy_score;
 use crate::library::{Library, Lyrics, fuzzy_search_tracks};
@@ -303,6 +303,10 @@ pub struct UiState {
     pub muted: bool,
     pub lyrics: Option<Lyrics>,
     pub lyrics_scroll: usize,
+    pub online_lyrics: bool,
+    pub lyrics_provider: LyricsProvider,
+    pub lyrics_loading: bool,
+    pub lyrics_force_fetch: bool,
     pub eq_bands: [i8; 5],
     pub eq_preset_idx: usize,
     pub eq_selected_band: usize,
@@ -319,11 +323,13 @@ pub struct UiState {
     pub native_art_placed: Option<(PathBuf, Rect)>,
     pub art_cover_path: Option<PathBuf>,
     pub zen_mode: bool,
+    pub zen_show_lyrics: bool,
+    pub zen_menu_open: bool,
+    pub zen_menu_selected: usize,
+    pub zen_menu_rects: Vec<Rect>,
     pub chameleon_enabled: bool,
     pub base_theme: Theme,
     pub target_theme: Option<Theme>,
-    pub waveform_enabled: bool,
-    pub current_waveform: Option<(PathBuf, Vec<u8>)>,
     pub scanning: bool,
     pub spinner_frame: usize,
     pub palette_query: String,
@@ -404,6 +410,10 @@ impl UiState {
             muted: false,
             lyrics: None,
             lyrics_scroll: 0,
+            online_lyrics: false,
+            lyrics_provider: LyricsProvider::Auto,
+            lyrics_loading: false,
+            lyrics_force_fetch: false,
             eq_bands: [0; 5],
             eq_preset_idx: 0,
             eq_selected_band: 0,
@@ -420,11 +430,13 @@ impl UiState {
             native_art_placed: None,
             art_cover_path: None,
             zen_mode: false,
+            zen_show_lyrics: false,
+            zen_menu_open: false,
+            zen_menu_selected: 0,
+            zen_menu_rects: Vec::new(),
             chameleon_enabled: false,
             base_theme: Theme::default(),
             target_theme: None,
-            waveform_enabled: false,
-            current_waveform: None,
             scanning: false,
             spinner_frame: 0,
             palette_query: String::new(),
@@ -464,11 +476,13 @@ impl UiState {
         let mut items = vec![
             PaletteItem { label: "Toggle Zen Now-Playing View".into(), hint: "z".into(), kind: PaletteAction::Run(Action::ToggleZen) },
             PaletteItem { label: "Toggle Chameleon Cover-Art Theme".into(), hint: "M".into(), kind: PaletteAction::Run(Action::ToggleChameleon) },
-            PaletteItem { label: "Toggle Waveform Scrubber".into(), hint: "w".into(), kind: PaletteAction::Run(Action::ToggleWaveform) },
             PaletteItem { label: "Toggle Visualizer".into(), hint: "v".into(), kind: PaletteAction::Run(Action::ToggleVisualizer) },
             PaletteItem { label: "Cycle Visualizer FPS".into(), hint: "V".into(), kind: PaletteAction::Run(Action::CycleVisualizerFps) },
             PaletteItem { label: "Toggle Queue".into(), hint: "Q".into(), kind: PaletteAction::Run(Action::ToggleQueue) },
             PaletteItem { label: "Toggle Lyrics".into(), hint: "L".into(), kind: PaletteAction::Run(Action::ToggleLyrics) },
+            PaletteItem { label: "Lyrics with Visualizer".into(), hint: ":lyrics viz".into(), kind: PaletteAction::Run(Action::ToggleLyricsWithVisualizer) },
+            PaletteItem { label: "Toggle Online Lyrics".into(), hint: ":lyrics online".into(), kind: PaletteAction::Run(Action::ToggleOnlineLyrics) },
+            PaletteItem { label: "Cycle Lyrics Provider".into(), hint: ":lyrics auto".into(), kind: PaletteAction::Run(Action::CycleLyricsProvider) },
             PaletteItem { label: "Track Info & Cover Art".into(), hint: "i".into(), kind: PaletteAction::Run(Action::OpenTrackInfo) },
             PaletteItem { label: "Edit Track Tags".into(), hint: "E".into(), kind: PaletteAction::Run(Action::OpenTagEditor) },
             PaletteItem { label: "Open Equalizer".into(), hint: "e".into(), kind: PaletteAction::Run(Action::OpenEqualizer) },
@@ -1325,6 +1339,47 @@ fn render_player_screen(
     }
 }
 
+fn render_zen_cover_art(
+    frame: &mut Frame,
+    state: &mut UiState,
+    cover_path: &Path,
+    art_rect: Rect,
+) {
+    // Only expose native Kitty/iTerm2 placement when no overlay is open.
+    if state.mode == InputMode::Normal {
+        state.layout.art_rect = art_rect;
+        state.art_cover_path = Some(cover_path.to_path_buf());
+    }
+    if state.image_protocol == art::ImageProtocol::HalfBlock {
+        let cache_hit = state
+            .art_cache
+            .as_ref()
+            .map(|(p, c, r, _)| p.as_path() == cover_path && *c == art_rect.width && *r == art_rect.height)
+            .unwrap_or(false);
+        if !cache_hit {
+            if let Some(lines) = art::render_cover_art_lines(cover_path, art_rect.width, art_rect.height) {
+                state.art_cache = Some((cover_path.to_path_buf(), art_rect.width, art_rect.height, lines));
+            }
+        }
+        if let Some((p, _, _, lines)) = &state.art_cache {
+            if p.as_path() == cover_path {
+                frame.render_widget(Paragraph::new(lines.clone()), art_rect);
+            }
+        }
+    } else {
+        let cache_hit = state
+            .native_art_cache
+            .as_ref()
+            .map(|(p, _)| p.as_path() == cover_path)
+            .unwrap_or(false);
+        if !cache_hit {
+            if let Some(png) = art::encode_cover_png(cover_path) {
+                state.native_art_cache = Some((cover_path.to_path_buf(), png));
+            }
+        }
+    }
+}
+
 fn render_zen_screen(
     frame: &mut Frame,
     area: Rect,
@@ -1334,6 +1389,7 @@ fn render_zen_screen(
 ) {
     state.layout.library_list_inner = Rect::default();
     state.layout.queue_list_inner = Rect::default();
+    state.zen_menu_rects.clear();
 
     let vertical = Layout::default()
         .direction(Direction::Vertical)
@@ -1351,13 +1407,106 @@ fn render_zen_screen(
         .current_path()
         .and_then(|p| library.get_by_path(p));
     let body = vertical[1];
-    let outer = Block::default()
+    let mut outer = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(state.theme.c_border()))
+        .title_bottom(
+            Line::from(Span::styled(
+                " Esc menu · z exit zen ",
+                Style::default()
+                    .fg(state.theme.c_ink_muted())
+                    .add_modifier(Modifier::ITALIC),
+            ))
+            .alignment(Alignment::Center),
+        )
         .padding(Padding::new(2, 2, 1, 1));
+    if !state.zen_menu_open && state.zen_show_lyrics {
+        let top_title = if let Some(l) = &state.lyrics {
+            Some(format!(" lyrics · {} ", l.source))
+        } else if state.lyrics_loading {
+            Some(format!(" lyrics · {} ", state.lyrics_provider.label()))
+        } else {
+            None
+        };
+        if let Some(t) = top_title {
+            outer = outer.title(Span::styled(
+                t,
+                Style::default()
+                    .fg(state.theme.c_accent())
+                    .add_modifier(Modifier::ITALIC),
+            ));
+        }
+    }
     let inner = outer.inner(body);
     frame.render_widget(outer, body);
+
+    let minimal_mode = !state.zen_menu_open && !state.zen_show_lyrics && !state.show_visualizer;
+    let title_str = track
+        .map(|t| t.title.as_str())
+        .unwrap_or("nothing playing");
+    let artist_str = track
+        .and_then(|t| t.artist.as_deref())
+        .unwrap_or("");
+    let album_str = track
+        .and_then(|t| t.album.as_deref())
+        .unwrap_or("");
+
+    if minimal_mode {
+        let mut info_lines = vec![Line::from(Span::styled(
+            truncate_display_width(title_str, inner.width as usize),
+            Style::default()
+                .fg(state.theme.c_ink_primary())
+                .add_modifier(Modifier::BOLD),
+        ))];
+        if !artist_str.is_empty() {
+            info_lines.push(Line::from(Span::styled(
+                truncate_display_width(artist_str, inner.width as usize),
+                Style::default()
+                    .fg(state.theme.c_accent())
+                    .add_modifier(Modifier::ITALIC),
+            )));
+        }
+        if !album_str.is_empty() {
+            info_lines.push(Line::from(Span::styled(
+                truncate_display_width(album_str, inner.width as usize),
+                Style::default()
+                    .fg(state.theme.c_ink_muted())
+                    .add_modifier(Modifier::ITALIC),
+            )));
+        }
+        let info_h = info_lines.len() as u16;
+
+        if let Some(cover_path) = track.and_then(|t| t.cover_art_path.clone()) {
+            if inner.width >= 20 && inner.height >= info_h + 6 {
+                let art_h = inner.height.saturating_sub(info_h + 2).min(20);
+                let art_w = (art_h * 2).min(inner.width.saturating_sub(4));
+                let total_h = art_h + 1 + info_h;
+                let top_y = inner.y + inner.height.saturating_sub(total_h) / 2;
+                let art_x = inner.x + inner.width.saturating_sub(art_w) / 2;
+                render_zen_cover_art(frame, state, &cover_path, Rect::new(art_x, top_y, art_w, art_h));
+                frame.render_widget(
+                    Paragraph::new(info_lines).alignment(Alignment::Center),
+                    Rect::new(inner.x, top_y + art_h + 1, inner.width, info_h),
+                );
+            } else {
+                let top_y = inner.y + inner.height.saturating_sub(info_h) / 2;
+                frame.render_widget(
+                    Paragraph::new(info_lines).alignment(Alignment::Center),
+                    Rect::new(inner.x, top_y, inner.width, info_h),
+                );
+            }
+        } else {
+            let top_y = inner.y + inner.height.saturating_sub(info_h) / 2;
+            frame.render_widget(
+                Paragraph::new(info_lines).alignment(Alignment::Center),
+                Rect::new(inner.x, top_y, inner.width, info_h),
+            );
+        }
+
+        render_now_playing_bar(frame, vertical[2], state, player, library);
+        return;
+    }
 
     let has_cover = track.and_then(|t| t.cover_art_path.as_ref()).is_some();
     let show_art = has_cover && inner.width >= 56 && inner.height >= 10;
@@ -1376,67 +1525,37 @@ fn render_zen_screen(
         if let Some(cover_path) = track.and_then(|t| t.cover_art_path.clone()) {
             let art_y = cols[0].y + inner.height.saturating_sub(art_h) / 2;
             let art_rect = Rect::new(cols[0].x, art_y, art_w, art_h);
-            // Only expose native Kitty/iTerm2 placement when no overlay is open.
-            if state.mode == InputMode::Normal {
-                state.layout.art_rect = art_rect;
-                state.art_cover_path = Some(cover_path.clone());
-            }
-            if state.image_protocol == art::ImageProtocol::HalfBlock {
-                let cache_hit = state
-                    .art_cache
-                    .as_ref()
-                    .map(|(p, c, r, _)| p == &cover_path && *c == art_w && *r == art_h)
-                    .unwrap_or(false);
-                if !cache_hit {
-                    if let Some(lines) = art::render_cover_art_lines(&cover_path, art_w, art_h) {
-                        state.art_cache = Some((cover_path.clone(), art_w, art_h, lines));
-                    }
-                }
-                if let Some((p, _, _, lines)) = &state.art_cache {
-                    if p == &cover_path {
-                        frame.render_widget(Paragraph::new(lines.clone()), art_rect);
-                    }
-                }
-            } else {
-                let cache_hit = state
-                    .native_art_cache
-                    .as_ref()
-                    .map(|(p, _)| p == &cover_path)
-                    .unwrap_or(false);
-                if !cache_hit {
-                    if let Some(png) = art::encode_cover_png(&cover_path) {
-                        state.native_art_cache = Some((cover_path, png));
-                    }
-                }
-            }
+            render_zen_cover_art(frame, state, &cover_path, art_rect);
         }
         cols[1]
     } else {
         inner
     };
 
+    let viz_only = !state.zen_menu_open && !state.zen_show_lyrics && state.show_visualizer;
+    let lyrics_and_viz = !state.zen_menu_open
+        && state.zen_show_lyrics
+        && state.show_visualizer
+        && right_rect.height >= 11;
     let right_rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(4),
-            Constraint::Min(3),
-            Constraint::Length(if state.show_visualizer && right_rect.height >= 12 {
-                5
-            } else {
-                0
-            }),
-        ])
+        .constraints(if lyrics_and_viz {
+            [
+                Constraint::Length(4),
+                Constraint::Min(3),
+                Constraint::Length(1),
+                Constraint::Length(5),
+            ]
+        } else {
+            [
+                Constraint::Length(4),
+                Constraint::Min(3),
+                Constraint::Length(0),
+                Constraint::Length(0),
+            ]
+        })
         .split(right_rect);
 
-    let title_str = track
-        .map(|t| t.title.as_str())
-        .unwrap_or("nothing playing");
-    let artist_str = track
-        .and_then(|t| t.artist.as_deref())
-        .unwrap_or("");
-    let album_str = track
-        .and_then(|t| t.album.as_deref())
-        .unwrap_or("");
     let mut header_lines = vec![Line::from(Span::styled(
         truncate_display_width(title_str, right_rows[0].width as usize),
         Style::default()
@@ -1461,53 +1580,167 @@ fn render_zen_screen(
     }
     frame.render_widget(Paragraph::new(header_lines), right_rows[0]);
 
-    if let Some(lyrics) = &state.lyrics {
-        let active = lyrics.active_line_index(player.position());
-        let vh = right_rows[1].height as usize;
-        let start = active
-            .map(|a| a.saturating_sub(vh / 2))
-            .unwrap_or_else(|| state.lyrics_scroll.min(lyrics.lines.len().saturating_sub(vh)));
-        let lines: Vec<Line> = lyrics
-            .lines
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(vh)
-            .map(|(idx, line)| {
-                let is_act = active == Some(idx);
-                let style = if is_act {
+    if state.zen_menu_open {
+        let menu_area = right_rows[1];
+        let mut y = menu_area.y;
+        let max_y = menu_area.y + menu_area.height;
+        let row_w = 38u16.min(menu_area.width);
+        let online_str = if state.online_lyrics { "on" } else { "off" };
+        let items: [(&str, &str); 6] = [
+            ("lyrics", "L"),
+            ("visualizer", "v"),
+            ("lyrics + visualizer", "L + v"),
+            ("minimal (cover only)", "—"),
+            ("online lyrics", online_str),
+            ("provider", state.lyrics_provider.label()),
+        ];
+
+        if y < max_y {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    "what to show",
                     Style::default()
-                        .fg(state.theme.c_accent())
-                        .add_modifier(Modifier::BOLD | Modifier::ITALIC)
-                } else {
-                    Style::default().fg(state.theme.c_ink_muted())
-                };
-                Line::from(Span::styled(
-                    truncate_display_width(&line.text, right_rows[1].width as usize),
-                    style,
-                ))
-            })
-            .collect();
-        frame.render_widget(Paragraph::new(lines), right_rows[1]);
-    } else if !state.show_visualizer {
-        let hint = if right_rows[1].height >= 3 {
-            vec![
-                Line::from(""),
-                Line::from(Span::styled(
-                    "z exit zen  ·  v visualizer  ·  L lyrics  ·  : commands",
+                        .fg(state.theme.c_ink_muted())
+                        .add_modifier(Modifier::ITALIC),
+                )),
+                Rect::new(menu_area.x, y, row_w, 1),
+            );
+            y += 2;
+        }
+
+        for (i, (label, hint)) in items.iter().enumerate() {
+            if i == 4 && y < max_y {
+                let div = "─".repeat(row_w.saturating_sub(2) as usize);
+                frame.render_widget(
+                    Paragraph::new(Span::styled(div, Style::default().fg(state.theme.c_border()))),
+                    Rect::new(menu_area.x, y, row_w, 1),
+                );
+                y += 1;
+            }
+            if y >= max_y {
+                state.zen_menu_rects.push(Rect::default());
+                continue;
+            }
+            let rect = Rect::new(menu_area.x, y, row_w, 1);
+            state.zen_menu_rects.push(rect);
+            let sel = i == state.zen_menu_selected;
+            let bg = if sel {
+                state.theme.c_selected_bg()
+            } else {
+                Color::Reset
+            };
+            let prefix = if sel { "▸ " } else { "  " };
+            let fg = if sel {
+                state.theme.c_accent()
+            } else {
+                state.theme.c_ink_primary()
+            };
+            let hint_fg = if sel {
+                state.theme.c_ink_primary()
+            } else {
+                state.theme.c_ink_muted()
+            };
+            let label_w = (row_w as usize).saturating_sub(display_width(hint) + 4);
+            let line = Line::from(vec![
+                Span::styled(prefix, Style::default().fg(state.theme.c_accent()).bg(bg)),
+                Span::styled(
+                    pad_to_display_width(label, label_w),
+                    Style::default()
+                        .fg(fg)
+                        .bg(bg)
+                        .add_modifier(if sel { Modifier::BOLD } else { Modifier::empty() }),
+                ),
+                Span::styled(
+                    (*hint).to_string(),
+                    Style::default()
+                        .fg(hint_fg)
+                        .bg(bg)
+                        .add_modifier(Modifier::ITALIC),
+                ),
+                Span::styled(" ", Style::default().bg(bg)),
+            ]);
+            frame.render_widget(Paragraph::new(line), rect);
+            y += 1;
+        }
+
+        if y + 1 < max_y {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    "Enter select · Esc close · z exit zen",
                     Style::default()
                         .fg(state.theme.c_border())
                         .add_modifier(Modifier::ITALIC),
                 )),
-            ]
+                Rect::new(menu_area.x, y + 1, menu_area.width, 1),
+            );
+        }
+    } else if state.zen_show_lyrics {
+        if let Some(lyrics) = &state.lyrics {
+            let active = lyrics.active_line_index(player.position());
+            let vh = right_rows[1].height as usize;
+            let start = active
+                .map(|a| a.saturating_sub(vh / 2))
+                .unwrap_or_else(|| state.lyrics_scroll.min(lyrics.lines.len().saturating_sub(vh)));
+            let lines: Vec<Line> = lyrics
+                .lines
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(vh)
+                .map(|(idx, line)| {
+                    let is_act = active == Some(idx);
+                    let style = if is_act {
+                        Style::default()
+                            .fg(state.theme.c_accent())
+                            .add_modifier(Modifier::BOLD | Modifier::ITALIC)
+                    } else {
+                        Style::default().fg(state.theme.c_ink_muted())
+                    };
+                    Line::from(Span::styled(
+                        truncate_display_width(&line.text, right_rows[1].width as usize),
+                        style,
+                    ))
+                })
+                .collect();
+            frame.render_widget(Paragraph::new(lines), right_rows[1]);
+        } else if state.lyrics_loading {
+            let msg = format!("fetching lyrics ({})…", state.lyrics_provider.label());
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    msg,
+                    Style::default()
+                        .fg(state.theme.c_accent())
+                        .add_modifier(Modifier::ITALIC),
+                )),
+                right_rows[1],
+            );
         } else {
-            vec![]
-        };
-        frame.render_widget(Paragraph::new(hint), right_rows[1]);
+            let msg = if state.online_lyrics {
+                "no lyrics found · :lyrics fetch  or  :lyrics auto"
+            } else {
+                "no local lyrics · :lyrics online on  or  L hide"
+            };
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    msg,
+                    Style::default()
+                        .fg(state.theme.c_ink_muted())
+                        .add_modifier(Modifier::ITALIC),
+                )),
+                right_rows[1],
+            );
+        }
+    } else if viz_only {
+        let vh = right_rows[1].height.min(10);
+        let vy = right_rows[1].y + right_rows[1].height.saturating_sub(vh) / 2;
+        let viz_rect = Rect::new(right_rows[1].x, vy, right_rows[1].width, vh);
+        if viz_rect.height >= 3 {
+            render_visualizer_content(frame, viz_rect, state);
+        }
     }
 
-    if right_rows[2].height >= 3 {
-        render_visualizer_content(frame, right_rows[2], state);
+    if lyrics_and_viz && right_rows[3].height >= 3 {
+        render_visualizer_content(frame, right_rows[3], state);
     }
 
     render_now_playing_bar(frame, vertical[2], state, player, library);
@@ -2438,48 +2671,8 @@ fn render_now_playing_bar(
         );
         let prog_hovered = hovered == Some(HoverTarget::ProgressBar);
         let bar_w = prog_cols[1].width as usize;
-        let current_path = player.queue().current_path();
-        let wave_match = if state.waveform_enabled {
-            match (&state.current_waveform, current_path) {
-                (Some((wp, bars)), Some(cp)) if wp.as_path() == cp && !bars.is_empty() => Some(bars),
-                _ => None,
-            }
-        } else {
-            None
-        };
 
-        let bar_line = if let Some(wave) = wave_match {
-            const WBLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-            let playhead = if dur > 0.0 && bar_w > 0 {
-                (((bar_w - 1) as f64) * ratio).round() as usize
-            } else {
-                0
-            };
-            let mut spans = Vec::with_capacity(bar_w);
-            for x in 0..bar_w {
-                let widx = if bar_w <= 1 {
-                    0
-                } else {
-                    (x * (wave.len() - 1)) / (bar_w - 1)
-                };
-                let amp = wave[widx] as usize;
-                let lvl = (amp * 7) / 255;
-                let ch = WBLOCKS[lvl.min(7)];
-                let style = if dur > 0.0 && x == playhead {
-                    Style::default()
-                        .fg(state.theme.c_ink_primary())
-                        .add_modifier(Modifier::BOLD)
-                } else if x < playhead {
-                    Style::default().fg(state.theme.c_accent())
-                } else if prog_hovered {
-                    Style::default().fg(state.theme.c_ink_muted())
-                } else {
-                    Style::default().fg(state.theme.c_border())
-                };
-                spans.push(Span::styled(ch.to_string(), style));
-            }
-            Line::from(spans)
-        } else if dur > 0.0 && bar_w >= 2 {
+        let bar_line = if dur > 0.0 && bar_w >= 2 {
             let dot_pos = ((bar_w - 1) as f64 * ratio).round() as usize;
             let dot_pos = dot_pos.min(bar_w - 1);
             let filled_len = dot_pos;
@@ -3206,6 +3399,11 @@ fn render_lyrics_overlay(
         Some(l) => format!(" lyrics · {} (unsynced) ", l.source),
         None => " lyrics ".to_string(),
     };
+    let online_label = if state.online_lyrics { "on" } else { "off" };
+    let bottom_hint = format!(
+        " o online:{online_label} · p {} · r fetch · v viz ",
+        state.lyrics_provider.label()
+    );
     let outer = Block::default()
         .title(Span::styled(
             title,
@@ -3213,6 +3411,15 @@ fn render_lyrics_overlay(
                 .fg(state.theme.c_accent())
                 .add_modifier(Modifier::ITALIC),
         ))
+        .title_bottom(
+            Line::from(Span::styled(
+                bottom_hint,
+                Style::default()
+                    .fg(state.theme.c_ink_muted())
+                    .add_modifier(Modifier::ITALIC),
+            ))
+            .alignment(Alignment::Center),
+        )
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(state.theme.c_accent()))
@@ -3220,50 +3427,79 @@ fn render_lyrics_overlay(
     let inner = outer.inner(rect);
     frame.render_widget(outer, rect);
 
-    let Some(lyrics) = &state.lyrics else {
+    let (lyrics_area, viz_area) = if state.show_visualizer && inner.height >= 10 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(5),
+                Constraint::Length(1),
+                Constraint::Length(4),
+            ])
+            .split(inner);
+        (chunks[0], Some(chunks[2]))
+    } else {
+        (inner, None)
+    };
+
+    if let Some(lyrics) = &state.lyrics {
+        let active = lyrics.active_line_index(player.position());
+        let vh = lyrics_area.height as usize;
+        let start = if let Some(act) = active {
+            act.saturating_sub(vh / 2)
+        } else {
+            state.lyrics_scroll.min(lyrics.lines.len().saturating_sub(vh))
+        };
+
+        let lines: Vec<Line> = lyrics
+            .lines
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(vh)
+            .map(|(idx, line)| {
+                let is_act = active == Some(idx);
+                let style = if is_act {
+                    Style::default()
+                        .fg(state.theme.c_accent())
+                        .add_modifier(Modifier::BOLD | Modifier::ITALIC)
+                } else {
+                    Style::default().fg(state.theme.c_ink_muted())
+                };
+                Line::from(Span::styled(
+                    truncate_display_width(&line.text, lyrics_area.width as usize),
+                    style,
+                ))
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), lyrics_area);
+    } else {
+        let empty_msg = if state.lyrics_loading {
+            format!("fetching lyrics ({})…", state.lyrics_provider.label())
+        } else if state.online_lyrics {
+            "no lyrics found · press p to switch provider or r to retry".to_string()
+        } else {
+            "no local .lrc or embedded lyrics · press o to enable online lyrics".to_string()
+        };
         frame.render_widget(
-            Paragraph::new("no .lrc file or embedded lyrics found")
+            Paragraph::new(empty_msg)
                 .alignment(Alignment::Center)
+                .wrap(Wrap { trim: true })
                 .style(
                     Style::default()
-                        .fg(state.theme.c_ink_muted())
+                        .fg(if state.lyrics_loading {
+                            state.theme.c_accent()
+                        } else {
+                            state.theme.c_ink_muted()
+                        })
                         .add_modifier(Modifier::ITALIC),
                 ),
-            inner,
+            lyrics_area,
         );
-        return;
-    };
+    }
 
-    let active = lyrics.active_line_index(player.position());
-    let vh = inner.height as usize;
-    let start = if let Some(act) = active {
-        act.saturating_sub(vh / 2)
-    } else {
-        state.lyrics_scroll.min(lyrics.lines.len().saturating_sub(vh))
-    };
-
-    let lines: Vec<Line> = lyrics
-        .lines
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take(vh)
-        .map(|(idx, line)| {
-            let is_act = active == Some(idx);
-            let style = if is_act {
-                Style::default()
-                    .fg(state.theme.c_accent())
-                    .add_modifier(Modifier::BOLD | Modifier::ITALIC)
-            } else {
-                Style::default().fg(state.theme.c_ink_muted())
-            };
-            Line::from(Span::styled(
-                truncate_display_width(&line.text, inner.width as usize),
-                style,
-            ))
-        })
-        .collect();
-    frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), inner);
+    if let Some(v_rect) = viz_area {
+        render_visualizer_content(frame, v_rect, state);
+    }
 }
 
 fn render_equalizer_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) {
@@ -3677,7 +3913,7 @@ fn render_reset_confirm_overlay(frame: &mut Frame, area: Rect, state: &mut UiSta
                         .add_modifier(Modifier::BOLD),
                 )),
                 Line::from(Span::styled(
-                    "Clears index, covers, waveforms, themes & playlists.",
+                    "Clears index, covers, themes & playlists.",
                     Style::default().fg(state.theme.c_ink_muted()),
                 )),
                 Line::from(Span::styled(

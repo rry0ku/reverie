@@ -46,6 +46,80 @@ impl fmt::Display for ReplayGainMode {
     }
 }
 
+/// Online lyrics provider selection (Auto tries providers in order for the best synced match).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LyricsProvider {
+    #[default]
+    Auto,
+    BetterLyrics,
+    Unison,
+    LyricsPlus,
+    KuGou,
+    Lrclib,
+    YouTubeMusic,
+}
+
+impl LyricsProvider {
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Auto => Self::BetterLyrics,
+            Self::BetterLyrics => Self::Unison,
+            Self::Unison => Self::LyricsPlus,
+            Self::LyricsPlus => Self::KuGou,
+            Self::KuGou => Self::Lrclib,
+            Self::Lrclib => Self::YouTubeMusic,
+            Self::YouTubeMusic => Self::Auto,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::BetterLyrics => "Better Lyrics",
+            Self::Unison => "Unison",
+            Self::LyricsPlus => "LyricsPlus",
+            Self::KuGou => "KuGou",
+            Self::Lrclib => "LRCLIB",
+            Self::YouTubeMusic => "YouTube Music",
+        }
+    }
+
+    pub fn cache_key(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::BetterLyrics => "better_lyrics",
+            Self::Unison => "unison",
+            Self::LyricsPlus => "lyricsplus",
+            Self::KuGou => "kugou",
+            Self::Lrclib => "lrclib",
+            Self::YouTubeMusic => "youtube_music",
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Option<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "auto" | "best" => Some(Self::Auto),
+            "better" | "betterlyrics" | "better-lyrics" | "better_lyrics" | "bl" => {
+                Some(Self::BetterLyrics)
+            }
+            "unison" => Some(Self::Unison),
+            "lyricsplus" | "lyrics-plus" | "lyrics_plus" | "kpoe" | "lp" => Some(Self::LyricsPlus),
+            "kugou" | "kg" => Some(Self::KuGou),
+            "lrclib" | "lrc" => Some(Self::Lrclib),
+            "ytm" | "ytmusic" | "youtube" | "youtube-music" | "youtube_music" | "yt" => {
+                Some(Self::YouTubeMusic)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for LyricsProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.label())
+    }
+}
+
 fn default_eq_preset() -> String {
     "Flat".to_string()
 }
@@ -68,7 +142,9 @@ pub struct AppConfig {
     #[serde(default)]
     pub chameleon_theme: bool,
     #[serde(default)]
-    pub waveform_scrubber: bool,
+    pub online_lyrics: bool,
+    #[serde(default)]
+    pub lyrics_provider: LyricsProvider,
     #[serde(default)]
     pub keybindings: HashMap<String, String>,
 }
@@ -83,7 +159,8 @@ impl Default for AppConfig {
             eq_preset: default_eq_preset(),
             eq_bands: [0; 5],
             chameleon_theme: false,
-            waveform_scrubber: false,
+            online_lyrics: false,
+            lyrics_provider: LyricsProvider::Auto,
             keybindings: HashMap::new(),
         }
     }
@@ -258,6 +335,21 @@ mod tests {
 
         let loaded = AppConfig::load(&path);
         assert_eq!(loaded, cfg);
+        assert_eq!(LyricsProvider::Auto.cycle(), LyricsProvider::BetterLyrics);
+        assert_eq!(LyricsProvider::YouTubeMusic.cycle(), LyricsProvider::Auto);
+        assert_eq!(
+            LyricsProvider::from_str_loose("better-lyrics"),
+            Some(LyricsProvider::BetterLyrics)
+        );
+        assert_eq!(
+            LyricsProvider::from_str_loose("kpoe"),
+            Some(LyricsProvider::LyricsPlus)
+        );
+        assert_eq!(
+            LyricsProvider::from_str_loose("ytm"),
+            Some(LyricsProvider::YouTubeMusic)
+        );
+        assert_eq!(LyricsProvider::from_str_loose("unknown"), None);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

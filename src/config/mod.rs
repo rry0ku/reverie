@@ -53,8 +53,8 @@ pub fn cover_cache_dir() -> PathBuf {
     runtime_cache_dir().join("covers")
 }
 
-pub fn waveform_cache_dir() -> PathBuf {
-    runtime_cache_dir().join("waveforms")
+pub fn lyrics_cache_dir() -> PathBuf {
+    runtime_cache_dir().join("lyrics")
 }
 
 fn cleanup_legacy_dir(legacy: &Path, current: &Path) {
@@ -63,9 +63,9 @@ fn cleanup_legacy_dir(legacy: &Path, current: &Path) {
     }
 }
 
-/// Removes legacy persistent `covers/` and `waveforms/` caches moved to `runtime_cache_dir()`.
+/// Removes legacy persistent `covers/`, `waveforms/`, and `lyrics/` caches moved to `runtime_cache_dir()`.
 pub fn cleanup_legacy_caches() {
-    for sub in ["covers", "waveforms"] {
+    for sub in ["covers", "waveforms", "lyrics"] {
         cleanup_legacy_dir(&cache_dir().join(sub), &runtime_cache_dir().join(sub));
     }
 }
@@ -125,7 +125,7 @@ mod tests {
     fn ephemeral_caches_live_in_runtime_cache_dir() {
         let rt = runtime_cache_dir();
         assert_eq!(cover_cache_dir(), rt.join("covers"));
-        assert_eq!(waveform_cache_dir(), rt.join("waveforms"));
+        assert_eq!(lyrics_cache_dir(), rt.join("lyrics"));
     }
 
     #[test]

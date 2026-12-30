@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
-pub use lyrics::{Lyrics, load_lyrics};
+pub use lyrics::{Lyrics, LyricsLoader, LyricsQuery, load_cached_lyrics, load_lyrics};
 pub use metadata::{Track, extract_metadata, file_stat, path_to_file_url, write_track_tags};
 pub use search::fuzzy_search_tracks;
 
