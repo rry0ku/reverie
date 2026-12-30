@@ -66,6 +66,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub eq_bands: [i8; 5],
     #[serde(default)]
+    pub chameleon_theme: bool,
+    #[serde(default)]
+    pub waveform_scrubber: bool,
+    #[serde(default)]
     pub keybindings: HashMap<String, String>,
 }
 
@@ -78,6 +82,8 @@ impl Default for AppConfig {
             notifications: false,
             eq_preset: default_eq_preset(),
             eq_bands: [0; 5],
+            chameleon_theme: false,
+            waveform_scrubber: false,
             keybindings: HashMap::new(),
         }
     }

@@ -233,6 +233,109 @@ pub fn render_cover_art_lines(path: &Path, cols: u16, rows: u16) -> Option<Vec<L
     Some(lines)
 }
 
+fn rgb_hue_deg(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let rf = r as f32 / 255.0;
+    let gf = g as f32 / 255.0;
+    let bf = b as f32 / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let l = (max + min) * 0.5;
+    let d = max - min;
+    if d <= 1e-5 {
+        return (0.0, 0.0, l);
+    }
+    let s = d / (1.0 - (2.0 * l - 1.0).abs()).max(1e-5);
+    let h = if (max - rf).abs() <= 1e-5 {
+        60.0 * ((gf - bf) / d).rem_euclid(6.0)
+    } else if (max - gf).abs() <= 1e-5 {
+        60.0 * ((bf - rf) / d + 2.0)
+    } else {
+        60.0 * ((rf - gf) / d + 4.0)
+    };
+    (h, s.clamp(0.0, 1.0), l.clamp(0.0, 1.0))
+}
+
+/// Extracts dominant `(accent, secondary)` RGB colors from packed `rgb24` pixel bytes.
+pub fn extract_palette_from_rgb24(rgb: &[u8]) -> Option<((u8, u8, u8), (u8, u8, u8))> {
+    let mut weights = [0.0f32; 12];
+    let mut r_sum = [0.0f32; 12];
+    let mut g_sum = [0.0f32; 12];
+    let mut b_sum = [0.0f32; 12];
+
+    for px in rgb.chunks_exact(3) {
+        let (r, g, b) = (px[0], px[1], px[2]);
+        let (h, s, l) = rgb_hue_deg(r, g, b);
+        if s < 0.16 || l < 0.12 || l > 0.88 {
+            continue;
+        }
+        let bucket = ((h / 30.0).floor() as usize) % 12;
+        let w = s * (1.0 - (2.0 * l - 1.0).abs());
+        weights[bucket] += w;
+        r_sum[bucket] += r as f32 * w;
+        g_sum[bucket] += g as f32 * w;
+        b_sum[bucket] += b as f32 * w;
+    }
+
+    let (best_idx, &best_w) = weights
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))?;
+    if best_w <= 0.0 {
+        return None;
+    }
+
+    let avg = |i: usize| -> (u8, u8, u8) {
+        let w = weights[i].max(1e-5);
+        (
+            (r_sum[i] / w).round().clamp(0.0, 255.0) as u8,
+            (g_sum[i] / w).round().clamp(0.0, 255.0) as u8,
+            (b_sum[i] / w).round().clamp(0.0, 255.0) as u8,
+        )
+    };
+
+    let accent = avg(best_idx);
+
+    let mut second_idx: Option<usize> = None;
+    let mut second_w = 0.0f32;
+    for (i, &w) in weights.iter().enumerate() {
+        let dist = ((i as isize - best_idx as isize).abs()).min(12 - (i as isize - best_idx as isize).abs());
+        if dist >= 2 && w > second_w {
+            second_w = w;
+            second_idx = Some(i);
+        }
+    }
+
+    let secondary = match second_idx {
+        Some(i) if second_w > best_w * 0.15 => avg(i),
+        _ => (
+            ((accent.0 as f32 * 0.8 + 45.0).clamp(0.0, 255.0)) as u8,
+            ((accent.1 as f32 * 0.85 + 25.0).clamp(0.0, 255.0)) as u8,
+            ((accent.2 as f32 * 0.85 + 35.0).clamp(0.0, 255.0)) as u8,
+        ),
+    };
+
+    Some((accent, secondary))
+}
+
+/// Samples a cover image down to 24×24 via `ffmpeg` and extracts dominant `(accent, secondary)` colors.
+pub fn extract_palette_from_cover(path: &Path) -> Option<((u8, u8, u8), (u8, u8, u8))> {
+    if !path.is_file() {
+        return None;
+    }
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-vf", "scale=24:24", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.len() < 3 {
+        return None;
+    }
+    extract_palette_from_rgb24(&out.stdout)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,5 +359,22 @@ mod tests {
         assert!(text.contains("\x1b\\\x1b_Gm=0;"));
         assert!(text.ends_with("\x1b\\"));
         Ok(())
+    }
+
+    #[test]
+    fn extract_palette_picks_dominant_and_distinct_secondary() {
+        let mut rgb = Vec::new();
+        for _ in 0..40 {
+            rgb.extend_from_slice(&[220, 60, 80]); // dominant crimson
+        }
+        for _ in 0..20 {
+            rgb.extend_from_slice(&[60, 170, 230]); // distinct cyan-blue
+        }
+        let palette = extract_palette_from_rgb24(&rgb);
+        assert!(palette.is_some());
+        if let Some((accent, secondary)) = palette {
+            assert!(accent.0 > accent.2);
+            assert!(secondary.2 > secondary.0);
+        }
     }
 }

@@ -1,11 +1,13 @@
 //! Keyboard and mouse input mapping for normal, search, and help modes.
 
+pub mod ex;
 pub mod mouse;
 
 use std::collections::HashMap;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+pub use ex::{ExCommand, ExSuggestion, SleepArg, ex_completions, parse_ex_command};
 pub use mouse::{MouseAction, MouseState};
 
 /// Active input mode controlling how keystrokes are interpreted.
@@ -27,6 +29,8 @@ pub enum InputMode {
     Equalizer,
     AudioDevices,
     TagEdit,
+    CommandPalette,
+    CommandLine,
 }
 
 /// High-level user actions produced by keyboard input.
@@ -125,6 +129,21 @@ pub enum Action {
     TagChar(char),
     TagBackspace,
     TagSave,
+    ToggleZen,
+    ToggleChameleon,
+    ToggleWaveform,
+    OpenCommandPalette,
+    PaletteChar(char),
+    PaletteBackspace,
+    PaletteConfirm,
+    OpenCommandLine,
+    CmdChar(char),
+    CmdBackspace,
+    CmdTab,
+    CmdBackTab,
+    CmdHistoryUp,
+    CmdHistoryDown,
+    CmdSubmit,
     ToggleHelp,
     None,
 }
@@ -173,6 +192,10 @@ fn parse_action_name(name: &str) -> Option<Action> {
         "search" => Some(Action::OpenSearch),
         "home" => Some(Action::GoHome),
         "help" => Some(Action::ToggleHelp),
+        "zen" => Some(Action::ToggleZen),
+        "chameleon" => Some(Action::ToggleChameleon),
+        "waveform" => Some(Action::ToggleWaveform),
+        "palette" | "command_palette" => Some(Action::OpenCommandPalette),
         "quit" => Some(Action::Quit),
         _ => None,
     }
@@ -197,6 +220,12 @@ pub fn map_key_event_with_overrides(
 
     if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c')) {
         return Action::Quit;
+    }
+    if key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char('p'))
+        && mode != InputMode::CommandPalette
+    {
+        return Action::OpenCommandPalette;
     }
 
     if mode == InputMode::Normal && !overrides.is_empty() {
@@ -369,6 +398,38 @@ pub fn map_key_event_with_overrides(
             }
             _ => Action::None,
         },
+        InputMode::CommandPalette => match key.code {
+            KeyCode::Esc => Action::CloseOverlay,
+            KeyCode::Enter => Action::PaletteConfirm,
+            KeyCode::Backspace => Action::PaletteBackspace,
+            KeyCode::Up => Action::MoveUp,
+            KeyCode::Down => Action::MoveDown,
+            KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => Action::MoveUp,
+            KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => Action::MoveDown,
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                Action::PaletteChar(c)
+            }
+            _ => Action::None,
+        },
+        InputMode::CommandLine => match key.code {
+            KeyCode::Esc => Action::CloseOverlay,
+            KeyCode::Enter => Action::CmdSubmit,
+            KeyCode::Backspace => Action::CmdBackspace,
+            KeyCode::Tab => Action::CmdTab,
+            KeyCode::BackTab => Action::CmdBackTab,
+            KeyCode::Up => Action::CmdHistoryUp,
+            KeyCode::Down => Action::CmdHistoryDown,
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                Action::CmdChar(c)
+            }
+            _ => Action::None,
+        },
         InputMode::Normal => match key.code {
             KeyCode::Char('q') => Action::Quit,
             KeyCode::Char('j') | KeyCode::Down => Action::MoveDown,
@@ -425,6 +486,10 @@ pub fn map_key_event_with_overrides(
             KeyCode::Char('Q') => Action::ToggleQueue,
             KeyCode::Char('v') => Action::ToggleVisualizer,
             KeyCode::Char('V') => Action::CycleVisualizerFps,
+            KeyCode::Char('w') => Action::ToggleWaveform,
+            KeyCode::Char('z') => Action::ToggleZen,
+            KeyCode::Char('M') => Action::ToggleChameleon,
+            KeyCode::Char(':') => Action::OpenCommandLine,
             KeyCode::Char('t') => Action::OpenThemes,
             KeyCode::Esc => Action::CloseOverlay,
             KeyCode::Char('?') => Action::ToggleHelp,

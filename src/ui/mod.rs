@@ -19,10 +19,27 @@ use ratatui::widgets::{
 
 use crate::config::playlists::PlaylistFile;
 use crate::config::settings::HistoryStore;
-use crate::input::InputMode;
+use crate::input::{Action, ExSuggestion, InputMode, ex_completions};
 use crate::library::search::fuzzy_score;
 use crate::library::{Library, Lyrics, fuzzy_search_tracks};
 use crate::player::{AbLoopState, AudioDevice, EQ_FREQS, EQ_PRESETS, PlaybackStatus, Player, RepeatMode};
+
+/// Action represented by an entry in the Command Palette (`:` / `Ctrl+P`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PaletteAction {
+    Run(Action),
+    ApplyTheme(usize),
+    ApplyEqPreset(usize),
+    LoadPlaylist(usize),
+}
+
+/// One searchable entry in the Command Palette.
+#[derive(Debug, Clone)]
+pub struct PaletteItem {
+    pub label: String,
+    pub hint: String,
+    pub kind: PaletteAction,
+}
 
 /// Library browse view mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -300,6 +317,24 @@ pub struct UiState {
     pub image_protocol: art::ImageProtocol,
     pub native_art_cache: Option<(PathBuf, Vec<u8>)>,
     pub native_art_placed: Option<(PathBuf, Rect)>,
+    pub art_cover_path: Option<PathBuf>,
+    pub zen_mode: bool,
+    pub chameleon_enabled: bool,
+    pub base_theme: Theme,
+    pub target_theme: Option<Theme>,
+    pub waveform_enabled: bool,
+    pub current_waveform: Option<(PathBuf, Vec<u8>)>,
+    pub scanning: bool,
+    pub spinner_frame: usize,
+    pub palette_query: String,
+    pub palette_items: Vec<PaletteItem>,
+    pub palette_filtered: Vec<usize>,
+    pub palette_state: ListState,
+    pub cmd_input: String,
+    pub cmd_history: Vec<String>,
+    pub cmd_history_idx: Option<usize>,
+    pub cmd_suggestions: Vec<ExSuggestion>,
+    pub cmd_selected: Option<usize>,
     pub dragging_queue_index: Option<usize>,
     pub dirty: bool,
 }
@@ -380,6 +415,24 @@ impl UiState {
             image_protocol: art::detect_protocol(),
             native_art_cache: None,
             native_art_placed: None,
+            art_cover_path: None,
+            zen_mode: false,
+            chameleon_enabled: false,
+            base_theme: Theme::default(),
+            target_theme: None,
+            waveform_enabled: false,
+            current_waveform: None,
+            scanning: false,
+            spinner_frame: 0,
+            palette_query: String::new(),
+            palette_items: Vec::new(),
+            palette_filtered: Vec::new(),
+            palette_state: ListState::default(),
+            cmd_input: String::new(),
+            cmd_history: Vec::new(),
+            cmd_history_idx: None,
+            cmd_suggestions: Vec::new(),
+            cmd_selected: None,
             dragging_queue_index: None,
             dirty: true,
         }
@@ -391,6 +444,122 @@ impl UiState {
             LibraryView::Artists | LibraryView::Albums | LibraryView::Genres
         ) && self.category_filter.is_none()
             && self.search_query.is_empty()
+    }
+
+    pub fn open_command_palette(&mut self) {
+        let mut items = vec![
+            PaletteItem { label: "Toggle Zen Now-Playing View".into(), hint: "z".into(), kind: PaletteAction::Run(Action::ToggleZen) },
+            PaletteItem { label: "Toggle Chameleon Cover-Art Theme".into(), hint: "M".into(), kind: PaletteAction::Run(Action::ToggleChameleon) },
+            PaletteItem { label: "Toggle Waveform Scrubber".into(), hint: "w".into(), kind: PaletteAction::Run(Action::ToggleWaveform) },
+            PaletteItem { label: "Toggle Visualizer".into(), hint: "v".into(), kind: PaletteAction::Run(Action::ToggleVisualizer) },
+            PaletteItem { label: "Cycle Visualizer FPS".into(), hint: "V".into(), kind: PaletteAction::Run(Action::CycleVisualizerFps) },
+            PaletteItem { label: "Toggle Queue".into(), hint: "Q".into(), kind: PaletteAction::Run(Action::ToggleQueue) },
+            PaletteItem { label: "Toggle Lyrics".into(), hint: "L".into(), kind: PaletteAction::Run(Action::ToggleLyrics) },
+            PaletteItem { label: "Track Info & Cover Art".into(), hint: "i".into(), kind: PaletteAction::Run(Action::OpenTrackInfo) },
+            PaletteItem { label: "Edit Track Tags".into(), hint: "E".into(), kind: PaletteAction::Run(Action::OpenTagEditor) },
+            PaletteItem { label: "Open Equalizer".into(), hint: "e".into(), kind: PaletteAction::Run(Action::OpenEqualizer) },
+            PaletteItem { label: "Switch Audio Output Device".into(), hint: "D".into(), kind: PaletteAction::Run(Action::OpenAudioDevices) },
+            PaletteItem { label: "Toggle Mute".into(), hint: "m".into(), kind: PaletteAction::Run(Action::ToggleMute) },
+            PaletteItem { label: "Toggle Shuffle".into(), hint: "s".into(), kind: PaletteAction::Run(Action::ToggleShuffle) },
+            PaletteItem { label: "Cycle Repeat Mode".into(), hint: "r".into(), kind: PaletteAction::Run(Action::CycleRepeat) },
+            PaletteItem { label: "Cycle A–B Loop".into(), hint: "b".into(), kind: PaletteAction::Run(Action::CycleAbLoop) },
+            PaletteItem { label: "Cycle Sleep Timer".into(), hint: "T".into(), kind: PaletteAction::Run(Action::CycleSleepTimer) },
+            PaletteItem { label: "Cycle Crossfade".into(), hint: "F".into(), kind: PaletteAction::Run(Action::CycleCrossfade) },
+            PaletteItem { label: "Cycle ReplayGain".into(), hint: "y".into(), kind: PaletteAction::Run(Action::CycleReplayGain) },
+            PaletteItem { label: "Toggle Desktop Notifications".into(), hint: "N".into(), kind: PaletteAction::Run(Action::ToggleNotifications) },
+            PaletteItem { label: "Cycle Sort Order".into(), hint: "S".into(), kind: PaletteAction::Run(Action::CycleSort) },
+            PaletteItem { label: "Rescan Library".into(), hint: "R".into(), kind: PaletteAction::Run(Action::RescanLibrary) },
+            PaletteItem { label: "Toggle Favorite".into(), hint: "f".into(), kind: PaletteAction::Run(Action::ToggleFavorite) },
+            PaletteItem { label: "Clear Queue".into(), hint: "C".into(), kind: PaletteAction::Run(Action::ClearQueue) },
+            PaletteItem { label: "View: All Tracks".into(), hint: "1".into(), kind: PaletteAction::Run(Action::SetLibraryView(0)) },
+            PaletteItem { label: "View: Artists".into(), hint: "2".into(), kind: PaletteAction::Run(Action::SetLibraryView(1)) },
+            PaletteItem { label: "View: Albums".into(), hint: "3".into(), kind: PaletteAction::Run(Action::SetLibraryView(2)) },
+            PaletteItem { label: "View: Genres".into(), hint: "4".into(), kind: PaletteAction::Run(Action::SetLibraryView(3)) },
+            PaletteItem { label: "View: Favorites".into(), hint: "5".into(), kind: PaletteAction::Run(Action::SetLibraryView(4)) },
+            PaletteItem { label: "View: Play History".into(), hint: "6".into(), kind: PaletteAction::Run(Action::SetLibraryView(5)) },
+            PaletteItem { label: "Browse Folder".into(), hint: "o".into(), kind: PaletteAction::Run(Action::OpenBrowser) },
+            PaletteItem { label: "Open Playlists".into(), hint: "P".into(), kind: PaletteAction::Run(Action::OpenPlaylists) },
+            PaletteItem { label: "Open Themes".into(), hint: "t".into(), kind: PaletteAction::Run(Action::OpenThemes) },
+            PaletteItem { label: "Go Home".into(), hint: "H".into(), kind: PaletteAction::Run(Action::GoHome) },
+            PaletteItem { label: "Help / Keybindings".into(), hint: "?".into(), kind: PaletteAction::Run(Action::ToggleHelp) },
+            PaletteItem { label: "Quit Reverie".into(), hint: "q".into(), kind: PaletteAction::Run(Action::Quit) },
+        ];
+        for (i, preset) in self.theme_presets.iter().enumerate() {
+            items.push(PaletteItem {
+                label: format!("Theme: {}", preset.name),
+                hint: "theme".into(),
+                kind: PaletteAction::ApplyTheme(i),
+            });
+        }
+        for (i, (name, _)) in EQ_PRESETS.iter().enumerate() {
+            items.push(PaletteItem {
+                label: format!("EQ: {name}"),
+                hint: "eq".into(),
+                kind: PaletteAction::ApplyEqPreset(i),
+            });
+        }
+        for (i, pl) in self.playlists.iter().enumerate() {
+            items.push(PaletteItem {
+                label: format!("Playlist: {}", pl.name),
+                hint: format!("{} tracks", pl.tracks.len()),
+                kind: PaletteAction::LoadPlaylist(i),
+            });
+        }
+        self.palette_items = items;
+        self.palette_query.clear();
+        self.update_palette_filter();
+        self.mode = InputMode::CommandPalette;
+        self.dirty = true;
+    }
+
+    pub fn update_palette_filter(&mut self) {
+        let q = self.palette_query.trim();
+        if q.is_empty() {
+            self.palette_filtered = (0..self.palette_items.len()).collect();
+        } else {
+            let mut scored: Vec<(usize, i64)> = self
+                .palette_items
+                .iter()
+                .enumerate()
+                .filter_map(|(i, item)| {
+                    fuzzy_score(q, &item.label)
+                        .or_else(|| fuzzy_score(q, &item.hint))
+                        .map(|s| (i, s))
+                })
+                .collect();
+            scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            self.palette_filtered = scored.into_iter().map(|(i, _)| i).collect();
+        }
+        clamp_list_state(&mut self.palette_state, self.palette_filtered.len());
+    }
+
+    pub fn selected_palette_action(&self) -> Option<PaletteAction> {
+        let row = self.palette_state.selected()?;
+        let &idx = self.palette_filtered.get(row)?;
+        self.palette_items.get(idx).map(|item| item.kind)
+    }
+
+    pub fn open_command_line(&mut self) {
+        self.cmd_input.clear();
+        self.cmd_history_idx = None;
+        self.cmd_selected = None;
+        self.update_cmd_suggestions();
+        self.mode = InputMode::CommandLine;
+        self.dirty = true;
+    }
+
+    pub fn update_cmd_suggestions(&mut self) {
+        let theme_names: Vec<&str> = self.theme_presets.iter().map(|t| t.name.as_str()).collect();
+        let eq_names: Vec<&str> = EQ_PRESETS.iter().map(|(n, _)| *n).collect();
+        let pl_names: Vec<&str> = self.playlists.iter().map(|p| p.name.as_str()).collect();
+        self.cmd_suggestions = ex_completions(&self.cmd_input, &theme_names, &eq_names, &pl_names);
+        if self
+            .cmd_selected
+            .map(|i| i >= self.cmd_suggestions.len())
+            .unwrap_or(false)
+        {
+            self.cmd_selected = None;
+        }
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>) {
@@ -838,6 +1007,7 @@ pub fn render(frame: &mut Frame, state: &mut UiState, player: &Player, library: 
     state.layout.overlay_search_bar = Rect::default();
     state.layout.art_rect = Rect::default();
     state.layout.eq_slider_rects = [Rect::default(); 5];
+    state.art_cover_path = None;
 
     match state.screen {
         Screen::Home => render_home_screen(frame, area, state),
@@ -858,6 +1028,8 @@ pub fn render(frame: &mut Frame, state: &mut UiState, player: &Player, library: 
         InputMode::Equalizer => render_equalizer_overlay(frame, area, state),
         InputMode::AudioDevices => render_audio_devices_overlay(frame, area, state),
         InputMode::TagEdit => render_tag_editor_overlay(frame, area, state),
+        InputMode::CommandPalette => render_command_palette_overlay(frame, area, state),
+        InputMode::CommandLine => render_command_line_bar(frame, area, state),
         _ => {}
     }
 }
@@ -1084,6 +1256,11 @@ fn render_player_screen(
     player: &Player,
     library: &Library,
 ) {
+    if state.zen_mode {
+        render_zen_screen(frame, area, state, player, library);
+        return;
+    }
+
     let show_viz = state.show_visualizer && area.height >= 14;
     let vertical = Layout::default()
         .direction(Direction::Vertical)
@@ -1132,26 +1309,196 @@ fn render_player_screen(
     }
 }
 
-fn render_visualizer_pane(frame: &mut Frame, area: Rect, state: &UiState) {
-    let block = Block::default()
+fn render_zen_screen(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut UiState,
+    player: &Player,
+    library: &Library,
+) {
+    state.layout.library_list_inner = Rect::default();
+    state.layout.queue_list_inner = Rect::default();
+
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(8),
+            Constraint::Length(4),
+        ])
+        .split(area);
+
+    render_header_bar(frame, vertical[0], state);
+
+    let track = player
+        .queue()
+        .current_path()
+        .and_then(|p| library.get_by_path(p));
+    let body = vertical[1];
+    let outer = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(state.theme.c_border()))
-        .padding(Padding::horizontal(1));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+        .padding(Padding::new(2, 2, 1, 1));
+    let inner = outer.inner(body);
+    frame.render_widget(outer, body);
 
-    if inner.height == 0 || inner.width < 2 {
-        return;
+    let has_cover = track.and_then(|t| t.cover_art_path.as_ref()).is_some();
+    let show_art = has_cover && inner.width >= 56 && inner.height >= 10;
+
+    let right_rect = if show_art {
+        let art_h = inner.height.saturating_sub(2).min(18);
+        let art_w = (art_h * 2).min((inner.width * 42 / 100).max(16));
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Length(art_w + 3),
+                Constraint::Min(16),
+            ])
+            .split(inner);
+
+        if let Some(cover_path) = track.and_then(|t| t.cover_art_path.clone()) {
+            let art_y = cols[0].y + inner.height.saturating_sub(art_h) / 2;
+            let art_rect = Rect::new(cols[0].x, art_y, art_w, art_h);
+            // Only expose native Kitty/iTerm2 placement when no overlay is open.
+            if state.mode == InputMode::Normal {
+                state.layout.art_rect = art_rect;
+                state.art_cover_path = Some(cover_path.clone());
+            }
+            if state.image_protocol == art::ImageProtocol::HalfBlock {
+                let cache_hit = state
+                    .art_cache
+                    .as_ref()
+                    .map(|(p, c, r, _)| p == &cover_path && *c == art_w && *r == art_h)
+                    .unwrap_or(false);
+                if !cache_hit {
+                    if let Some(lines) = art::render_cover_art_lines(&cover_path, art_w, art_h) {
+                        state.art_cache = Some((cover_path.clone(), art_w, art_h, lines));
+                    }
+                }
+                if let Some((p, _, _, lines)) = &state.art_cache {
+                    if p == &cover_path {
+                        frame.render_widget(Paragraph::new(lines.clone()), art_rect);
+                    }
+                }
+            } else {
+                let cache_hit = state
+                    .native_art_cache
+                    .as_ref()
+                    .map(|(p, _)| p == &cover_path)
+                    .unwrap_or(false);
+                if !cache_hit {
+                    if let Some(png) = art::encode_cover_png(&cover_path) {
+                        state.native_art_cache = Some((cover_path, png));
+                    }
+                }
+            }
+        }
+        cols[1]
+    } else {
+        inner
+    };
+
+    let right_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(4),
+            Constraint::Min(3),
+            Constraint::Length(if state.show_visualizer && right_rect.height >= 12 {
+                5
+            } else {
+                0
+            }),
+        ])
+        .split(right_rect);
+
+    let title_str = track
+        .map(|t| t.title.as_str())
+        .unwrap_or("nothing playing");
+    let artist_str = track
+        .and_then(|t| t.artist.as_deref())
+        .unwrap_or("");
+    let album_str = track
+        .and_then(|t| t.album.as_deref())
+        .unwrap_or("");
+    let mut header_lines = vec![Line::from(Span::styled(
+        truncate_display_width(title_str, right_rows[0].width as usize),
+        Style::default()
+            .fg(state.theme.c_ink_primary())
+            .add_modifier(Modifier::BOLD),
+    ))];
+    if !artist_str.is_empty() {
+        header_lines.push(Line::from(Span::styled(
+            truncate_display_width(artist_str, right_rows[0].width as usize),
+            Style::default()
+                .fg(state.theme.c_accent())
+                .add_modifier(Modifier::ITALIC),
+        )));
+    }
+    if !album_str.is_empty() {
+        header_lines.push(Line::from(Span::styled(
+            truncate_display_width(album_str, right_rows[0].width as usize),
+            Style::default()
+                .fg(state.theme.c_ink_muted())
+                .add_modifier(Modifier::ITALIC),
+        )));
+    }
+    frame.render_widget(Paragraph::new(header_lines), right_rows[0]);
+
+    if let Some(lyrics) = &state.lyrics {
+        let active = lyrics.active_line_index(player.position());
+        let vh = right_rows[1].height as usize;
+        let start = active
+            .map(|a| a.saturating_sub(vh / 2))
+            .unwrap_or_else(|| state.lyrics_scroll.min(lyrics.lines.len().saturating_sub(vh)));
+        let lines: Vec<Line> = lyrics
+            .lines
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(vh)
+            .map(|(idx, line)| {
+                let is_act = active == Some(idx);
+                let style = if is_act {
+                    Style::default()
+                        .fg(state.theme.c_accent())
+                        .add_modifier(Modifier::BOLD | Modifier::ITALIC)
+                } else {
+                    Style::default().fg(state.theme.c_ink_muted())
+                };
+                Line::from(Span::styled(
+                    truncate_display_width(&line.text, right_rows[1].width as usize),
+                    style,
+                ))
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(lines), right_rows[1]);
+    } else if !state.show_visualizer {
+        let hint = if right_rows[1].height >= 3 {
+            vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    "z exit zen  ·  v visualizer  ·  L lyrics  ·  : commands",
+                    Style::default()
+                        .fg(state.theme.c_border())
+                        .add_modifier(Modifier::ITALIC),
+                )),
+            ]
+        } else {
+            vec![]
+        };
+        frame.render_widget(Paragraph::new(hint), right_rows[1]);
     }
 
-    const BLOCKS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-    let num_bars = ((inner.width as usize) + 1) / 2;
-    let total_rows = inner.height as usize;
-    let max_levels = total_rows * 8;
+    if right_rows[2].height >= 3 {
+        render_visualizer_content(frame, right_rows[2], state);
+    }
 
-    let mut heights = Vec::with_capacity(num_bars);
-    let src = &state.viz_bars;
+    render_now_playing_bar(frame, vertical[2], state, player, library);
+}
+
+fn resample_bars(src: &[f32], num_bars: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(num_bars);
     for b in 0..num_bars {
         let val = if src.is_empty() {
             0.0
@@ -1170,29 +1517,43 @@ fn render_visualizer_pane(frame: &mut Frame, area: Rect, state: &UiState) {
                 0.0
             }
         };
-        heights.push((val * max_levels as f32).round() as usize);
+        out.push(val);
     }
+    out
+}
+
+fn render_visualizer_content(frame: &mut Frame, inner: Rect, state: &UiState) {
+    if inner.height == 0 || inner.width < 2 {
+        return;
+    }
+    const BLOCKS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let num_bars = ((inner.width as usize) + 1) / 2;
+    let total_rows = inner.height as usize;
+    let max_levels = total_rows * 8;
+    let vals = resample_bars(&state.viz_bars, num_bars);
+    let heights: Vec<usize> = vals
+        .iter()
+        .map(|&v| (v * max_levels as f32).round() as usize)
+        .collect();
 
     let mut lines = Vec::with_capacity(total_rows);
     for row in 0..total_rows {
-        let row_from_bottom = total_rows - 1 - row;
-        let row_base = row_from_bottom * 8;
+        let rfb = total_rows - 1 - row;
+        let row_base = rfb * 8;
         let mut spans = Vec::with_capacity(num_bars * 2);
-
         for (b, &h) in heights.iter().enumerate() {
             if b > 0 {
                 spans.push(Span::raw(" "));
             }
             if h > row_base {
                 let level = (h - row_base).min(8);
-                let ch = BLOCKS[level];
-                let color = if row_from_bottom + 1 >= total_rows && total_rows >= 3 {
+                let color = if rfb + 1 >= total_rows && total_rows >= 3 {
                     state.theme.c_secondary()
                 } else {
                     state.theme.c_accent()
                 };
-                spans.push(Span::styled(ch.to_string(), Style::default().fg(color)));
-            } else if row_from_bottom == 0 {
+                spans.push(Span::styled(BLOCKS[level].to_string(), Style::default().fg(color)));
+            } else if rfb == 0 {
                 spans.push(Span::styled("▁", Style::default().fg(state.theme.c_border())));
             } else {
                 spans.push(Span::raw(" "));
@@ -1200,8 +1561,18 @@ fn render_visualizer_pane(frame: &mut Frame, area: Rect, state: &UiState) {
         }
         lines.push(Line::from(spans));
     }
-
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_visualizer_pane(frame: &mut Frame, area: Rect, state: &UiState) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(state.theme.c_border()))
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    render_visualizer_content(frame, inner, state);
 }
 
 fn render_header_bar(frame: &mut Frame, area: Rect, state: &mut UiState) {
@@ -1347,24 +1718,32 @@ fn render_library_pane(
     };
 
     let browsing_cats = state.is_browsing_categories();
+    const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+    let spin_suffix = if state.scanning {
+        format!(" · {}", SPINNER[state.spinner_frame % SPINNER.len()])
+    } else {
+        String::new()
+    };
     let title = if browsing_cats {
-        format!(" {} · {} ", state.library_view.label(), state.categories.len())
+        format!(" {} · {}{} ", state.library_view.label(), state.categories.len(), spin_suffix)
     } else if let Some(cat) = &state.category_filter {
         format!(
-            " {} · {} · {} ",
+            " {} · {} · {}{} ",
             state.library_view.label(),
             truncate_display_width(cat, 24),
-            state.filtered_library.len()
+            state.filtered_library.len(),
+            spin_suffix
         )
     } else if state.sort_mode != SortMode::Artist && state.library_view != LibraryView::History {
         format!(
-            " {} · {} · by {} ",
+            " {} · {} · by {}{} ",
             state.library_view.label(),
             state.filtered_library.len(),
-            state.sort_mode.label()
+            state.sort_mode.label(),
+            spin_suffix
         )
     } else {
-        format!(" {} · {} ", state.library_view.label(), state.filtered_library.len())
+        format!(" {} · {}{} ", state.library_view.label(), state.filtered_library.len(), spin_suffix)
     };
     let focused = state.focus == FocusPane::Library || !state.show_queue;
     let outer_block = Block::default()
@@ -1506,9 +1885,6 @@ fn render_library_pane(
                 let is_selected = selected_idx == Some(row_idx);
                 let is_hovered = hovered == Some(HoverTarget::LibraryRow(row_idx));
 
-                let bar = if is_selected { "▎" } else { " " };
-                let bar_style = Style::default().fg(state.theme.c_accent());
-
                 let (idx_text, idx_style) = if is_playing {
                     let glyph = if is_paused { " ⏸ " } else { " ▸ " };
                     (glyph.to_string(), Style::default().fg(state.theme.c_accent()))
@@ -1547,6 +1923,8 @@ fn render_library_pane(
                     state.theme.c_ink_muted()
                 });
 
+                let bar = if is_selected { "▎" } else { " " };
+                let bar_style = Style::default().fg(state.theme.c_accent());
                 let mut spans = vec![
                     Span::styled(bar, bar_style),
                     Span::styled(idx_text, idx_style),
@@ -2044,7 +2422,48 @@ fn render_now_playing_bar(
         );
         let prog_hovered = hovered == Some(HoverTarget::ProgressBar);
         let bar_w = prog_cols[1].width as usize;
-        let bar_line = if dur > 0.0 && bar_w >= 2 {
+        let current_path = player.queue().current_path();
+        let wave_match = if state.waveform_enabled {
+            match (&state.current_waveform, current_path) {
+                (Some((wp, bars)), Some(cp)) if wp.as_path() == cp && !bars.is_empty() => Some(bars),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let bar_line = if let Some(wave) = wave_match {
+            const WBLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+            let playhead = if dur > 0.0 && bar_w > 0 {
+                (((bar_w - 1) as f64) * ratio).round() as usize
+            } else {
+                0
+            };
+            let mut spans = Vec::with_capacity(bar_w);
+            for x in 0..bar_w {
+                let widx = if bar_w <= 1 {
+                    0
+                } else {
+                    (x * (wave.len() - 1)) / (bar_w - 1)
+                };
+                let amp = wave[widx] as usize;
+                let lvl = (amp * 7) / 255;
+                let ch = WBLOCKS[lvl.min(7)];
+                let style = if dur > 0.0 && x == playhead {
+                    Style::default()
+                        .fg(state.theme.c_ink_primary())
+                        .add_modifier(Modifier::BOLD)
+                } else if x < playhead {
+                    Style::default().fg(state.theme.c_accent())
+                } else if prog_hovered {
+                    Style::default().fg(state.theme.c_ink_muted())
+                } else {
+                    Style::default().fg(state.theme.c_border())
+                };
+                spans.push(Span::styled(ch.to_string(), style));
+            }
+            Line::from(spans)
+        } else if dur > 0.0 && bar_w >= 2 {
             let dot_pos = ((bar_w - 1) as f64 * ratio).round() as usize;
             let dot_pos = dot_pos.min(bar_w - 1);
             let filled_len = dot_pos;
@@ -2660,6 +3079,7 @@ fn render_track_info_overlay(
             let art_y = cols[0].y + inner.height.saturating_sub(art_rows) / 2;
             let art_rect = Rect::new(cols[0].x, art_y, art_cols, art_rows);
             state.layout.art_rect = art_rect;
+            state.art_cover_path = Some(cover_path.clone());
             if state.image_protocol == art::ImageProtocol::HalfBlock {
                 let cache_hit = state
                     .art_cache
@@ -3108,6 +3528,244 @@ fn render_tag_editor_overlay(frame: &mut Frame, area: Rect, state: &mut UiState)
     );
 }
 
+fn render_command_palette_overlay(frame: &mut Frame, area: Rect, state: &mut UiState) {
+    let popup_w = 64u16.min(area.width.saturating_sub(4));
+    let popup_h = 18u16.min(area.height.saturating_sub(4));
+    let x = area.x + (area.width.saturating_sub(popup_w)) / 2;
+    let y = area.y + (area.height.saturating_sub(popup_h)) / 2;
+    let rect = Rect::new(x, y, popup_w, popup_h);
+    state.layout.overlay_rect = rect;
+    frame.render_widget(Clear, rect);
+
+    let outer = Block::default()
+        .title(Span::styled(
+            " commands ",
+            Style::default()
+                .fg(state.theme.c_accent())
+                .add_modifier(Modifier::ITALIC),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(state.theme.c_accent()))
+        .padding(Padding::horizontal(1));
+    let inner = outer.inner(rect);
+    frame.render_widget(outer, rect);
+
+    if inner.height < 4 {
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+        ])
+        .split(inner);
+
+    let input_line = if state.palette_query.is_empty() {
+        Line::from(vec![
+            Span::styled(": ", Style::default().fg(state.theme.c_accent())),
+            Span::styled(
+                "type a command, theme, EQ preset, or playlist…",
+                Style::default()
+                    .fg(state.theme.c_ink_muted())
+                    .add_modifier(Modifier::ITALIC),
+            ),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(": ", Style::default().fg(state.theme.c_accent())),
+            Span::styled(
+                format!("{}_", state.palette_query),
+                Style::default().fg(state.theme.c_ink_primary()),
+            ),
+        ])
+    };
+    frame.render_widget(Paragraph::new(input_line), chunks[0]);
+    frame.render_widget(
+        Paragraph::new("─".repeat(chunks[1].width as usize))
+            .style(Style::default().fg(state.theme.c_border())),
+        chunks[1],
+    );
+
+    let w = chunks[2].width as usize;
+    let items: Vec<ListItem> = if state.palette_filtered.is_empty() {
+        vec![ListItem::new(Line::from(Span::styled(
+            "  no matching commands",
+            Style::default()
+                .fg(state.theme.c_ink_muted())
+                .add_modifier(Modifier::ITALIC),
+        )))]
+    } else {
+        state
+            .palette_filtered
+            .iter()
+            .filter_map(|&idx| state.palette_items.get(idx))
+            .map(|item| {
+                let hw = display_width(&item.hint);
+                let lw = w.saturating_sub(hw + 4);
+                ListItem::new(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(
+                        pad_to_display_width(&item.label, lw),
+                        Style::default().fg(state.theme.c_ink_primary()),
+                    ),
+                    Span::styled(
+                        format!(" {}", item.hint),
+                        Style::default()
+                            .fg(state.theme.c_ink_muted())
+                            .add_modifier(Modifier::ITALIC),
+                    ),
+                ]))
+            })
+            .collect()
+    };
+
+    state.layout.overlay_list_inner = chunks[2];
+    let list = List::new(items).highlight_style(
+        Style::default()
+            .bg(state.theme.c_selected_bg())
+            .add_modifier(Modifier::BOLD),
+    );
+    frame.render_stateful_widget(list, chunks[2], &mut state.palette_state);
+}
+
+fn render_command_line_bar(frame: &mut Frame, area: Rect, state: &mut UiState) {
+    if area.height < 3 || area.width < 12 {
+        return;
+    }
+    // Neovim (noice.nvim) floating top-center command bar.
+    let popup_w = 60u16.min(area.width.saturating_sub(4));
+    let x = area.x + (area.width.saturating_sub(popup_w)) / 2;
+    let y = area.y + 2u16.min(area.height.saturating_sub(3));
+    let bar_rect = Rect::new(x, y, popup_w, 3);
+
+    frame.render_widget(Clear, bar_rect);
+    let bar_block = Block::default()
+        .title(Span::styled(
+            " command ",
+            Style::default()
+                .fg(state.theme.c_accent())
+                .add_modifier(Modifier::ITALIC),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(state.theme.c_accent()))
+        .padding(Padding::horizontal(1));
+    let bar_inner = bar_block.inner(bar_rect);
+    frame.render_widget(bar_block, bar_rect);
+
+    let ghost = if !state.cmd_input.is_empty() {
+        let lower_in = state.cmd_input.to_lowercase();
+        state
+            .cmd_suggestions
+            .first()
+            .and_then(|s| {
+                let cmd_lower = s.command.to_lowercase();
+                if cmd_lower.starts_with(&lower_in) && s.command.len() > state.cmd_input.len() {
+                    Some(s.command[state.cmd_input.len()..].to_string())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let bar_line = Line::from(vec![
+        Span::styled(
+            ": ",
+            Style::default()
+                .fg(state.theme.c_accent())
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            state.cmd_input.clone(),
+            Style::default().fg(state.theme.c_ink_primary()),
+        ),
+        Span::styled("_", Style::default().fg(state.theme.c_accent())),
+        Span::styled(
+            ghost,
+            Style::default()
+                .fg(state.theme.c_ink_muted())
+                .add_modifier(Modifier::ITALIC),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(bar_line), bar_inner);
+
+    // Wildmenu drops down cleanly right below the top-center bar.
+    let avail_below = (area.y + area.height).saturating_sub(bar_rect.y + bar_rect.height + 1);
+    let show_menu = !state.cmd_suggestions.is_empty()
+        && (!state.cmd_input.is_empty() || state.cmd_selected.is_some())
+        && avail_below >= 3;
+
+    if show_menu {
+        let menu_rows = state
+            .cmd_suggestions
+            .len()
+            .min(6)
+            .min(avail_below.saturating_sub(2) as usize) as u16;
+        let menu_h = menu_rows + 2;
+        let menu_y = bar_rect.y + bar_rect.height;
+        let menu_rect = Rect::new(x, menu_y, popup_w, menu_h);
+        frame.render_widget(Clear, menu_rect);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(state.theme.c_border()))
+            .padding(Padding::horizontal(1));
+        let inner = block.inner(menu_rect);
+        frame.render_widget(block, menu_rect);
+
+        let w = inner.width as usize;
+        let sel = state.cmd_selected;
+        let mut lines = Vec::with_capacity(menu_rows as usize);
+        for (i, s) in state.cmd_suggestions.iter().take(menu_rows as usize).enumerate() {
+            let is_sel = sel == Some(i);
+            let dw = display_width(&s.desc);
+            let cw = w.saturating_sub(dw + 3);
+            let line = Line::from(vec![
+                Span::styled(
+                    pad_to_display_width(&format!(":{}", s.command), cw),
+                    Style::default()
+                        .fg(if is_sel {
+                            state.theme.c_accent()
+                        } else {
+                            state.theme.c_ink_primary()
+                        })
+                        .add_modifier(if is_sel {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
+                Span::raw("  "),
+                Span::styled(
+                    s.desc.clone(),
+                    Style::default()
+                        .fg(state.theme.c_ink_muted())
+                        .add_modifier(Modifier::ITALIC),
+                ),
+            ])
+            .style(if is_sel {
+                Style::default().bg(state.theme.c_selected_bg())
+            } else {
+                Style::default()
+            });
+            lines.push(line);
+        }
+        frame.render_widget(Paragraph::new(lines), inner);
+        state.layout.overlay_list_inner = inner;
+        state.layout.overlay_rect = Rect::new(x, y, popup_w, bar_rect.height + menu_h);
+    } else {
+        state.layout.overlay_list_inner = Rect::default();
+        state.layout.overlay_rect = bar_rect;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3287,6 +3945,8 @@ mod tests {
             (90, 24, Screen::Player, false, false, InputMode::Equalizer),
             (90, 24, Screen::Player, false, false, InputMode::AudioDevices),
             (90, 24, Screen::Player, false, false, InputMode::TagEdit),
+            (90, 24, Screen::Player, false, false, InputMode::CommandPalette),
+            (90, 24, Screen::Player, false, false, InputMode::CommandLine),
         ] {
             state.screen = screen;
             state.show_queue = show_q;

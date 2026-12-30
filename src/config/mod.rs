@@ -45,6 +45,10 @@ pub fn cover_cache_dir() -> PathBuf {
     cache_dir().join("covers")
 }
 
+pub fn waveform_cache_dir() -> PathBuf {
+    cache_dir().join("waveforms")
+}
+
 pub fn playlists_dir() -> PathBuf {
     data_dir().join("playlists")
 }

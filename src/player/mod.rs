@@ -2,6 +2,7 @@
 
 pub mod queue;
 pub mod visualizer;
+pub mod waveform;
 
 use std::path::{Path, PathBuf};
 
@@ -12,6 +13,7 @@ use libmpv2::mpv_end_file_reason;
 
 pub use queue::{Queue, RepeatMode};
 pub use visualizer::Visualizer;
+pub use waveform::WaveformLoader;
 
 use crate::config::settings::ReplayGainMode;
 

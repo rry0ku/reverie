@@ -15,16 +15,21 @@ use crossterm::event::{self, Event, MouseButton, MouseEventKind};
 use crate::config::playlists as pl_store;
 use crate::config::session::SessionState;
 use crate::config::settings::{AppConfig, FavoritesStore, HistoryStore};
-use crate::input::{Action, InputMode, MouseAction, MouseState, map_key_event_with_overrides};
+use crate::input::{
+    Action, ExCommand, InputMode, MouseAction, MouseState, SleepArg, map_key_event_with_overrides,
+    parse_ex_command,
+};
 use crate::library::{Library, extract_metadata, load_lyrics, path_to_file_url, write_track_tags};
 use crate::mpris::{
     MprisCommand, MprisHandle, MprisPlaylistInfo, MprisSnapshot, MprisTrackInfo, fallback_title,
     index_from_track_id, track_id_for_index,
 };
-use crate::player::{AbLoopState, EQ_PRESETS, PlaybackStatus, Player, PlayerEvent, Visualizer};
+use crate::player::{
+    AbLoopState, EQ_PRESETS, PlaybackStatus, Player, PlayerEvent, Visualizer, WaveformLoader,
+};
 use crate::ui::{
-    BrowserEntryKind, ControlId, FocusPane, HomeItem, LibraryView, Screen, TerminalGuard, Theme,
-    UiState, format_hex, parse_hex,
+    BrowserEntryKind, ControlId, FocusPane, HomeItem, LibraryView, PaletteAction, Screen,
+    TerminalGuard, Theme, UiState, format_hex, parse_hex,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -205,6 +210,20 @@ fn action_mutates_player_state(action: &Action) -> bool {
             | Action::OpenEqualizer
             | Action::OpenAudioDevices
             | Action::OpenTagEditor
+            | Action::ToggleZen
+            | Action::ToggleChameleon
+            | Action::ToggleWaveform
+            | Action::OpenCommandPalette
+            | Action::PaletteChar(_)
+            | Action::PaletteBackspace
+            | Action::PaletteConfirm
+            | Action::OpenCommandLine
+            | Action::CmdChar(_)
+            | Action::CmdBackspace
+            | Action::CmdTab
+            | Action::CmdBackTab
+            | Action::CmdHistoryUp
+            | Action::CmdHistoryDown
             | Action::SetLibraryView(_)
             | Action::CycleSort
             | Action::CategoryBack
@@ -289,6 +308,58 @@ fn prev_track_and_emit(player: &mut Player, mpris: &mut MprisHandle) {
     }
 }
 
+fn request_track_extras(
+    player: &Player,
+    library: &Library,
+    ui: &mut UiState,
+    waveform_loader: &mut WaveformLoader,
+    palette_cache: &std::collections::HashMap<PathBuf, ((u8, u8, u8), (u8, u8, u8))>,
+    palette_rx: &mut Option<(
+        PathBuf,
+        std::sync::mpsc::Receiver<Option<((u8, u8, u8), (u8, u8, u8))>>,
+    )>,
+) {
+    let Some(path) = player.queue().current_path() else {
+        return;
+    };
+    let (mtime, size) = library
+        .get_by_path(path)
+        .map(|t| (t.mtime_secs, t.file_size))
+        .unwrap_or_else(|| crate::library::file_stat(path));
+    waveform_loader.request(path, mtime, size);
+
+    if ui.zen_mode || ui.mode == InputMode::Lyrics {
+        ui.lyrics = load_lyrics(path);
+        ui.lyrics_scroll = 0;
+    }
+
+    if ui.chameleon_enabled {
+        let cover_opt = library
+            .get_by_path(path)
+            .and_then(|t| t.cover_art_path.clone());
+        if let Some(cover) = cover_opt {
+            if let Some(&(accent, secondary)) = palette_cache.get(&cover) {
+                ui.target_theme = Some(ui.base_theme.with_chameleon(accent, secondary));
+            } else {
+                let already_pending = palette_rx
+                    .as_ref()
+                    .map(|(p, _)| p == &cover)
+                    .unwrap_or(false);
+                if !already_pending {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let spawn_path = cover.clone();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(ui::art::extract_palette_from_cover(&spawn_path));
+                    });
+                    *palette_rx = Some((cover, rx));
+                }
+            }
+        } else {
+            ui.target_theme = Some(ui.base_theme.clone());
+        }
+    }
+}
+
 fn load_paths_into_app(
     paths: &[PathBuf],
     player: &mut Player,
@@ -296,46 +367,47 @@ fn load_paths_into_app(
     ui: &mut UiState,
     active_paths: &mut Vec<PathBuf>,
     resume_session: Option<&SessionState>,
+    bg_scan_rx: &mut Option<(bool, std::sync::mpsc::Receiver<Result<Library>>)>,
 ) -> Option<f64> {
-    let Ok(scanned) = Library::scan_paths(
-        paths,
-        &config::library_cache_path(),
-        &config::cover_cache_dir(),
-    ) else {
+    if !paths.iter().any(|p| p.exists()) {
         ui.set_status("could not scan path");
         return None;
-    };
-
-    if scanned.is_empty() {
-        ui.set_status("no audio files found");
-        return None;
     }
 
-    *library = scanned;
+    // Zero-latency startup: load cached tracks immediately and scan in background.
+    let cached = Library::load_cached_for_paths(paths, &config::library_cache_path());
+    let started_empty = cached.is_empty();
+
+    *library = cached;
     *active_paths = paths.to_vec();
     player.queue_mut().clear();
-    for p in library.paths() {
-        player.queue_mut().add(p);
-    }
-
     let mut pending_seek = None;
-    if let Some(session) = resume_session {
-        let _ = player.set_volume(session.volume);
-        let _ = player.set_rate(session.rate);
-        player.queue_mut().set_shuffle(session.shuffle);
-        player.queue_mut().set_repeat(session.repeat);
-        if let Some(last_path) = &session.last_track {
-            if let Some(pos) = player.queue().items().iter().position(|p| p == last_path) {
-                player.queue_mut().select(pos);
-                ui.queue_state.select(Some(pos));
-                if session.position_secs > 1.0 {
-                    pending_seek = Some(session.position_secs);
+
+    if !started_empty {
+        for p in library.paths() {
+            player.queue_mut().add(p);
+        }
+        if let Some(session) = resume_session {
+            let _ = player.set_volume(session.volume);
+            let _ = player.set_rate(session.rate);
+            player.queue_mut().set_shuffle(session.shuffle);
+            player.queue_mut().set_repeat(session.repeat);
+            if let Some(last_path) = &session.last_track {
+                if let Some(pos) = player.queue().items().iter().position(|p| p == last_path) {
+                    player.queue_mut().select(pos);
+                    ui.queue_state.select(Some(pos));
+                    if session.position_secs > 1.0 {
+                        pending_seek = Some(session.position_secs);
+                    }
                 }
             }
+        } else {
+            player.queue_mut().select(0);
+            ui.queue_state.select(Some(0));
         }
-    } else {
-        player.queue_mut().select(0);
-        ui.queue_state.select(Some(0));
+        if let Err(err) = player.load_and_play_current() {
+            ui.set_status(format!("playback error: {err}"));
+        }
     }
 
     ui.search_query.clear();
@@ -345,12 +417,20 @@ fn load_paths_into_app(
     ui.source_label = source_label_for_paths(paths);
     ui.screen = Screen::Player;
     ui.mode = InputMode::Normal;
-    ui.clear_status();
+    ui.scanning = true;
+    if started_empty {
+        ui.set_status("scanning library…");
+    } else {
+        ui.clear_status();
+    }
     ui.dirty = true;
 
-    if let Err(err) = player.load_and_play_current() {
-        ui.set_status(format!("playback error: {err}"));
-    }
+    let rx = Library::spawn_background_scan(
+        paths.to_vec(),
+        config::library_cache_path(),
+        config::cover_cache_dir(),
+    );
+    *bg_scan_rx = Some((started_empty, rx));
 
     pending_seek
 }
@@ -508,6 +588,7 @@ fn preview_selected_theme(ui: &mut UiState) {
 }
 
 fn save_current_theme(ui: &mut UiState) {
+    ui.base_theme = ui.theme.clone();
     let _ = ui.theme.save(&config::theme_path());
 }
 
@@ -518,6 +599,7 @@ fn activate_home_item(
     ui: &mut UiState,
     active_paths: &mut Vec<PathBuf>,
     pending_seek: &mut Option<f64>,
+    bg_scan_rx: &mut Option<(bool, std::sync::mpsc::Receiver<Result<Library>>)>,
 ) -> bool {
     match item {
         HomeItem::Resume => {
@@ -536,13 +618,14 @@ fn activate_home_item(
                         ui,
                         active_paths,
                         Some(&session),
+                        bg_scan_rx,
                     );
                 }
             }
         }
         HomeItem::OpenMusic(dir) => {
             *pending_seek =
-                load_paths_into_app(&[dir], player, library, ui, active_paths, None);
+                load_paths_into_app(&[dir], player, library, ui, active_paths, None, bg_scan_rx);
         }
         HomeItem::Browse => {
             let start_dir = ui.browser_dir.clone();
@@ -577,6 +660,7 @@ fn handle_action(
     cfg: &mut AppConfig,
     favorites: &mut FavoritesStore,
     sleep_timer: &mut SleepTimer,
+    bg_scan_rx: &mut Option<(bool, std::sync::mpsc::Receiver<Result<Library>>)>,
 ) -> Result<bool> {
     if ui.screen == Screen::Home && ui.mode == InputMode::Normal {
         match action {
@@ -598,8 +682,15 @@ fn handle_action(
                         ui,
                         active_paths,
                         pending_seek,
+                        bg_scan_rx,
                     ));
                 }
+            }
+            Action::OpenCommandPalette => {
+                ui.open_command_palette();
+            }
+            Action::OpenCommandLine => {
+                ui.open_command_line();
             }
             Action::OpenThemes => {
                 open_themes_menu(ui);
@@ -637,6 +728,10 @@ fn handle_action(
                     preview_selected_theme(ui);
                 }
                 InputMode::ThemeCustom => ui.move_theme_slot_selection(-1),
+                InputMode::CommandPalette => {
+                    let cur = ui.palette_state.selected().unwrap_or(0);
+                    ui.palette_state.select(Some(cur.saturating_sub(1)));
+                }
                 InputMode::Lyrics => ui.lyrics_scroll = ui.lyrics_scroll.saturating_sub(1),
                 InputMode::AudioDevices => {
                     let len = ui.audio_devices.len();
@@ -665,6 +760,13 @@ fn handle_action(
                     preview_selected_theme(ui);
                 }
                 InputMode::ThemeCustom => ui.move_theme_slot_selection(1),
+                InputMode::CommandPalette => {
+                    let len = ui.palette_filtered.len();
+                    if len > 0 {
+                        let cur = ui.palette_state.selected().unwrap_or(0);
+                        ui.palette_state.select(Some((cur + 1).min(len - 1)));
+                    }
+                }
                 InputMode::Lyrics => ui.lyrics_scroll = ui.lyrics_scroll.saturating_add(1),
                 InputMode::AudioDevices => {
                     let len = ui.audio_devices.len();
@@ -946,16 +1048,235 @@ fn handle_action(
             };
             if paths.is_empty() {
                 ui.set_status("no library folder to rescan");
-            } else if let Ok(scanned) = Library::scan_paths(
-                &paths,
-                &config::library_cache_path(),
-                &config::cover_cache_dir(),
-            ) {
-                *library = scanned;
-                ui.update_filter(library);
-                ui.set_status(format!("rescanned {} tracks", library.len()));
+            } else {
+                ui.scanning = true;
+                ui.set_status("rescanning library…");
+                let rx = Library::spawn_background_scan(
+                    paths,
+                    config::library_cache_path(),
+                    config::cover_cache_dir(),
+                );
+                *bg_scan_rx = Some((library.is_empty(), rx));
             }
             ui.dirty = true;
+        }
+        Action::ToggleZen => {
+            ui.zen_mode = !ui.zen_mode;
+            if ui.zen_mode {
+                if let Some(p) = player.queue().current_path() {
+                    ui.lyrics = load_lyrics(p);
+                    ui.lyrics_scroll = 0;
+                }
+                ui.set_status("zen view");
+            }
+            ui.dirty = true;
+        }
+        Action::ToggleChameleon => {
+            ui.chameleon_enabled = !ui.chameleon_enabled;
+            cfg.chameleon_theme = ui.chameleon_enabled;
+            let _ = cfg.save(&config::config_path());
+            if !ui.chameleon_enabled {
+                ui.target_theme = Some(ui.base_theme.clone());
+                ui.set_status("chameleon theme off");
+            } else {
+                ui.set_status("chameleon theme on");
+            }
+            ui.dirty = true;
+        }
+        Action::ToggleWaveform => {
+            ui.waveform_enabled = !ui.waveform_enabled;
+            cfg.waveform_scrubber = ui.waveform_enabled;
+            let _ = cfg.save(&config::config_path());
+            ui.set_status(if ui.waveform_enabled {
+                "waveform scrubber on"
+            } else {
+                "waveform scrubber off"
+            });
+            ui.dirty = true;
+        }
+        Action::OpenCommandPalette => {
+            ui.open_command_palette();
+        }
+        Action::OpenCommandLine => {
+            ui.open_command_line();
+        }
+        Action::CmdChar(c) => {
+            ui.cmd_input.push(c);
+            ui.cmd_selected = None;
+            ui.cmd_history_idx = None;
+            ui.update_cmd_suggestions();
+            ui.dirty = true;
+        }
+        Action::CmdBackspace => {
+            ui.cmd_input.pop();
+            ui.cmd_selected = None;
+            ui.cmd_history_idx = None;
+            ui.update_cmd_suggestions();
+            ui.dirty = true;
+        }
+        Action::CmdTab => {
+            if !ui.cmd_suggestions.is_empty() {
+                let next = match ui.cmd_selected {
+                    Some(i) => (i + 1) % ui.cmd_suggestions.len(),
+                    None => 0,
+                };
+                ui.cmd_selected = Some(next);
+                ui.cmd_input = ui.cmd_suggestions[next].command.clone();
+                ui.dirty = true;
+            }
+        }
+        Action::CmdBackTab => {
+            if !ui.cmd_suggestions.is_empty() {
+                let len = ui.cmd_suggestions.len();
+                let prev = match ui.cmd_selected {
+                    Some(0) | None => len - 1,
+                    Some(i) => i - 1,
+                };
+                ui.cmd_selected = Some(prev);
+                ui.cmd_input = ui.cmd_suggestions[prev].command.clone();
+                ui.dirty = true;
+            }
+        }
+        Action::CmdHistoryUp => {
+            if !ui.cmd_history.is_empty() {
+                let next = match ui.cmd_history_idx {
+                    None => ui.cmd_history.len() - 1,
+                    Some(i) => i.saturating_sub(1),
+                };
+                ui.cmd_history_idx = Some(next);
+                ui.cmd_input = ui.cmd_history[next].clone();
+                ui.cmd_selected = None;
+                ui.update_cmd_suggestions();
+                ui.dirty = true;
+            }
+        }
+        Action::CmdHistoryDown => {
+            if let Some(i) = ui.cmd_history_idx {
+                if i + 1 < ui.cmd_history.len() {
+                    let next = i + 1;
+                    ui.cmd_history_idx = Some(next);
+                    ui.cmd_input = ui.cmd_history[next].clone();
+                } else {
+                    ui.cmd_history_idx = None;
+                    ui.cmd_input.clear();
+                }
+                ui.cmd_selected = None;
+                ui.update_cmd_suggestions();
+                ui.dirty = true;
+            }
+        }
+        Action::CmdSubmit => {
+            let raw = ui.cmd_input.trim().to_string();
+            let selected_sug = ui
+                .cmd_selected
+                .and_then(|i| ui.cmd_suggestions.get(i))
+                .map(|s| s.command.clone());
+            let top_sug = ui.cmd_suggestions.first().map(|s| s.command.clone());
+            ui.mode = InputMode::Normal;
+            ui.cmd_input.clear();
+            ui.cmd_history_idx = None;
+            ui.cmd_selected = None;
+            ui.dirty = true;
+
+            if raw.is_empty() {
+                return Ok(false);
+            }
+            if ui.cmd_history.last().map(String::as_str) != Some(raw.as_str()) {
+                ui.cmd_history.push(raw.clone());
+                if ui.cmd_history.len() > 100 {
+                    ui.cmd_history.remove(0);
+                }
+            }
+
+            let parsed = parse_ex_command(&raw).or_else(|err| {
+                if let Some(sug) = selected_sug.or(top_sug) {
+                    parse_ex_command(&sug)
+                } else {
+                    Err(err)
+                }
+            });
+
+            let cmd = match parsed {
+                Ok(c) => c,
+                Err(err) => {
+                    ui.set_status(err);
+                    return Ok(false);
+                }
+            };
+
+            return execute_ex_command(
+                cmd,
+                player,
+                library,
+                ui,
+                mpris,
+                visualizer,
+                active_paths,
+                pending_seek,
+                cfg,
+                favorites,
+                sleep_timer,
+                bg_scan_rx,
+            );
+        }
+        Action::PaletteChar(c) => {
+            ui.palette_query.push(c);
+            ui.update_palette_filter();
+            ui.dirty = true;
+        }
+        Action::PaletteBackspace => {
+            ui.palette_query.pop();
+            ui.update_palette_filter();
+            ui.dirty = true;
+        }
+        Action::PaletteConfirm => {
+            let selected = ui.selected_palette_action();
+            ui.mode = InputMode::Normal;
+            ui.dirty = true;
+            if let Some(kind) = selected {
+                match kind {
+                    PaletteAction::Run(sub) => {
+                        return handle_action(
+                            sub,
+                            player,
+                            library,
+                            ui,
+                            mpris,
+                            visualizer,
+                            active_paths,
+                            pending_seek,
+                            cfg,
+                            favorites,
+                            sleep_timer,
+                            bg_scan_rx,
+                        );
+                    }
+                    PaletteAction::ApplyTheme(idx) => {
+                        if let Some(preset) = ui.theme_presets.get(idx).cloned() {
+                            ui.theme = preset.clone();
+                            ui.base_theme = preset;
+                            ui.target_theme = None;
+                            save_current_theme(ui);
+                            let name = ui.theme.name.clone();
+                            ui.set_status(format!("theme: {name}"));
+                        }
+                    }
+                    PaletteAction::ApplyEqPreset(idx) => {
+                        if let Some(&(name, bands)) = EQ_PRESETS.get(idx) {
+                            ui.eq_preset_idx = idx;
+                            ui.eq_bands = bands;
+                            cfg.eq_bands = bands;
+                            cfg.eq_preset = name.to_string();
+                            let _ = player.apply_equalizer(&bands);
+                            let _ = cfg.save(&config::config_path());
+                            ui.set_status(format!("eq: {name}"));
+                        }
+                    }
+                    PaletteAction::LoadPlaylist(idx) => {
+                        load_playlist_into_player(idx, player, library, ui, active_paths);
+                    }
+                }
+            }
         }
         Action::OpenTrackInfo => {
             let idx = if ui.focus == FocusPane::Library && !ui.is_browsing_categories() {
@@ -1400,6 +1721,7 @@ fn handle_action(
                             ui,
                             active_paths,
                             None,
+                            bg_scan_rx,
                         );
                     }
                     BrowserEntryKind::Parent | BrowserEntryKind::SubDir => {
@@ -1434,6 +1756,7 @@ fn handle_action(
                             ui,
                             active_paths,
                             None,
+                            bg_scan_rx,
                         );
                     }
                     BrowserEntryKind::Parent | BrowserEntryKind::SubDir => {
@@ -1458,7 +1781,7 @@ fn handle_action(
                 _ => ui.browser_dir.clone(),
             };
             *pending_seek =
-                load_paths_into_app(&[dir], player, library, ui, active_paths, None);
+                load_paths_into_app(&[dir], player, library, ui, active_paths, None, bg_scan_rx);
             ui.dirty = true;
         }
         Action::PlaylistLoad => {
@@ -1562,7 +1885,9 @@ fn handle_action(
                 | InputMode::Lyrics
                 | InputMode::Equalizer
                 | InputMode::AudioDevices
-                | InputMode::TagEdit => {
+                | InputMode::TagEdit
+                | InputMode::CommandPalette
+                | InputMode::CommandLine => {
                     ui.mode = InputMode::Normal;
                 }
                 InputMode::Themes => {
@@ -1899,6 +2224,257 @@ fn rect_contains(r: ratatui::layout::Rect, col: u16, row: u16) -> bool {
     r.width > 0 && r.height > 0 && col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height
 }
 
+#[allow(clippy::too_many_arguments)]
+fn execute_ex_command(
+    cmd: ExCommand,
+    player: &mut Player,
+    library: &mut Library,
+    ui: &mut UiState,
+    mpris: &mut MprisHandle,
+    visualizer: &mut Visualizer,
+    active_paths: &mut Vec<PathBuf>,
+    pending_seek: &mut Option<f64>,
+    cfg: &mut AppConfig,
+    favorites: &mut FavoritesStore,
+    sleep_timer: &mut SleepTimer,
+    bg_scan_rx: &mut Option<(bool, std::sync::mpsc::Receiver<Result<Library>>)>,
+) -> Result<bool> {
+    let mut dispatch = |a: Action| {
+        handle_action(
+            a,
+            player,
+            library,
+            ui,
+            mpris,
+            visualizer,
+            active_paths,
+            pending_seek,
+            cfg,
+            favorites,
+            sleep_timer,
+            bg_scan_rx,
+        )
+    };
+
+    match cmd {
+        ExCommand::Quit => return Ok(true),
+        ExCommand::Home => return dispatch(Action::GoHome),
+        ExCommand::Help => return dispatch(Action::ToggleHelp),
+        ExCommand::Play => {
+            let _ = player.play();
+            ui.dirty = true;
+        }
+        ExCommand::Pause => {
+            let _ = player.pause();
+            ui.dirty = true;
+        }
+        ExCommand::TogglePause => return dispatch(Action::TogglePause),
+        ExCommand::Stop => return dispatch(Action::Stop),
+        ExCommand::Next => return dispatch(Action::NextTrack),
+        ExCommand::Prev => return dispatch(Action::PrevTrack),
+        ExCommand::Mute => return dispatch(Action::ToggleMute),
+        ExCommand::AbLoop => return dispatch(Action::CycleAbLoop),
+        ExCommand::SeekRelative(secs) => {
+            seek_relative_and_emit(player, library, mpris, secs);
+            ui.dirty = true;
+        }
+        ExCommand::SeekAbsolute(secs) => {
+            if player.seek_absolute(secs).is_ok() {
+                mpris.emit_seeked(secs);
+            }
+            ui.dirty = true;
+        }
+        ExCommand::Volume(v) => {
+            if let Ok(vol) = player.set_volume(v) {
+                ui.set_status(format!("volume {vol:.0}%"));
+            }
+            ui.dirty = true;
+        }
+        ExCommand::Rate(r) => {
+            if let Ok(rate) = player.set_rate(r) {
+                ui.set_status(format!("rate {rate:.2}x"));
+            }
+            ui.dirty = true;
+        }
+        ExCommand::Shuffle(None) => return dispatch(Action::ToggleShuffle),
+        ExCommand::Shuffle(Some(on)) => {
+            player.queue_mut().set_shuffle(on);
+            if player.status() != PlaybackStatus::Stopped {
+                let _ = player.sync_gapless_next();
+            }
+            ui.set_status(format!("shuffle {}", if on { "on" } else { "off" }));
+            ui.dirty = true;
+        }
+        ExCommand::Repeat(None) => return dispatch(Action::CycleRepeat),
+        ExCommand::Repeat(Some(mode)) => {
+            let _ = player.set_repeat(mode);
+            ui.set_status(format!("repeat {mode}"));
+            ui.dirty = true;
+        }
+        ExCommand::ClearQueue => return dispatch(Action::ClearQueue),
+        ExCommand::PlayNext => return dispatch(Action::PlayNext),
+        ExCommand::View(v) => {
+            ui.library_view = v;
+            ui.category_filter = None;
+            ui.focus = FocusPane::Library;
+            ui.screen = Screen::Player;
+            ui.update_filter(library);
+            ui.set_status(v.label());
+            ui.dirty = true;
+        }
+        ExCommand::Sort(None) => return dispatch(Action::CycleSort),
+        ExCommand::Sort(Some(mode)) => {
+            ui.sort_mode = mode;
+            ui.update_filter(library);
+            ui.set_status(format!("sort: {}", mode.label()));
+            ui.dirty = true;
+        }
+        ExCommand::Rescan => return dispatch(Action::RescanLibrary),
+        ExCommand::Favorite => return dispatch(Action::ToggleFavorite),
+        ExCommand::Zen => return dispatch(Action::ToggleZen),
+        ExCommand::VizToggle => return dispatch(Action::ToggleVisualizer),
+        ExCommand::VizFps(None) => return dispatch(Action::CycleVisualizerFps),
+        ExCommand::VizFps(Some(fps)) => {
+            ui.visualizer_fps = fps;
+            ui.set_status(format!("viz {fps} fps"));
+            ui.dirty = true;
+        }
+        ExCommand::Waveform => return dispatch(Action::ToggleWaveform),
+        ExCommand::Chameleon => return dispatch(Action::ToggleChameleon),
+        ExCommand::EqOpen => return dispatch(Action::OpenEqualizer),
+        ExCommand::EqPreset(query) => {
+            let ql = query.to_lowercase();
+            let found = EQ_PRESETS
+                .iter()
+                .enumerate()
+                .find(|(_, (n, _))| n.to_lowercase().contains(&ql));
+            if let Some((idx, (name, bands))) = found {
+                ui.eq_preset_idx = idx;
+                ui.eq_bands = *bands;
+                cfg.eq_bands = *bands;
+                cfg.eq_preset = (*name).to_string();
+                let _ = player.apply_equalizer(bands);
+                let _ = cfg.save(&config::config_path());
+                ui.set_status(format!("eq: {name}"));
+            } else {
+                ui.set_status(format!("unknown eq preset: {query}"));
+            }
+            ui.dirty = true;
+        }
+        ExCommand::ReplayGain(None) => return dispatch(Action::CycleReplayGain),
+        ExCommand::ReplayGain(Some(mode)) => {
+            cfg.replaygain = mode;
+            let _ = player.set_replaygain(mode);
+            let _ = cfg.save(&config::config_path());
+            ui.set_status(format!("replaygain: {mode}"));
+            ui.dirty = true;
+        }
+        ExCommand::Sleep(arg) => {
+            *sleep_timer = match arg {
+                SleepArg::Off => SleepTimer::Off,
+                SleepArg::EndOfTrack => SleepTimer::EndOfTrack,
+                SleepArg::Minutes(m) => {
+                    SleepTimer::Until(Instant::now() + Duration::from_secs(m * 60), m)
+                }
+            };
+            ui.sleep_timer_label = sleep_timer.label();
+            ui.set_status(match arg {
+                SleepArg::Off => "sleep timer off".to_string(),
+                SleepArg::EndOfTrack => "sleep: end of track".to_string(),
+                SleepArg::Minutes(m) => format!("sleep: {m} min"),
+            });
+            ui.dirty = true;
+        }
+        ExCommand::Crossfade(None) => return dispatch(Action::CycleCrossfade),
+        ExCommand::Crossfade(Some(secs)) => {
+            cfg.crossfade_secs = secs;
+            let _ = cfg.save(&config::config_path());
+            if secs == 0 {
+                player.set_volume_multiplier(1.0);
+                ui.set_status("crossfade off");
+            } else {
+                ui.set_status(format!("crossfade {secs}s"));
+            }
+            ui.dirty = true;
+        }
+        ExCommand::Device => return dispatch(Action::OpenAudioDevices),
+        ExCommand::Notifications => return dispatch(Action::ToggleNotifications),
+        ExCommand::ThemeOpen => return dispatch(Action::OpenThemes),
+        ExCommand::ThemeApply(query) => {
+            let ql = query.to_lowercase();
+            let found = ui
+                .theme_presets
+                .iter()
+                .find(|t| t.name.to_lowercase().contains(&ql))
+                .cloned();
+            if let Some(preset) = found {
+                let name = preset.name.clone();
+                ui.theme = preset.clone();
+                ui.base_theme = preset;
+                ui.target_theme = None;
+                save_current_theme(ui);
+                ui.set_status(format!("theme: {name}"));
+            } else {
+                ui.set_status(format!("unknown theme: {query}"));
+            }
+            ui.dirty = true;
+        }
+        ExCommand::PlaylistOpen => return dispatch(Action::OpenPlaylists),
+        ExCommand::PlaylistLoad(query) => {
+            let ql = query.to_lowercase();
+            let found = ui
+                .playlists
+                .iter()
+                .position(|p| p.name.to_lowercase().contains(&ql));
+            if let Some(idx) = found {
+                load_playlist_into_player(idx, player, library, ui, active_paths);
+            } else {
+                ui.set_status(format!("playlist not found: {query}"));
+            }
+            ui.dirty = true;
+        }
+        ExCommand::PlaylistSave(name) => {
+            if player.queue().is_empty() {
+                ui.set_status("queue is empty");
+            } else {
+                match pl_store::save_playlist(&config::playlists_dir(), &name, player.queue().items())
+                {
+                    Ok(_) => {
+                        ui.playlists = pl_store::list_playlists(&config::playlists_dir());
+                        ui.clamp_playlist_selection();
+                        ui.active_playlist = Some(name.clone());
+                        ui.set_status(format!("saved playlist: {name}"));
+                    }
+                    Err(err) => ui.set_status(format!("save error: {err}")),
+                }
+            }
+            ui.dirty = true;
+        }
+        ExCommand::PlaylistDelete(name) => {
+            match pl_store::delete_playlist(&config::playlists_dir(), &name) {
+                Ok(true) => {
+                    if ui.active_playlist.as_deref() == Some(name.as_str()) {
+                        ui.active_playlist = None;
+                    }
+                    ui.playlists = pl_store::list_playlists(&config::playlists_dir());
+                    ui.clamp_playlist_selection();
+                    ui.set_status(format!("deleted playlist: {name}"));
+                }
+                Ok(false) => ui.set_status(format!("playlist not found: {name}")),
+                Err(err) => ui.set_status(format!("delete error: {err}")),
+            }
+            ui.dirty = true;
+        }
+        ExCommand::PlaylistExport => return dispatch(Action::PlaylistExportM3u),
+        ExCommand::PlaylistImport => return dispatch(Action::PlaylistImportM3u),
+        ExCommand::Lyrics => return dispatch(Action::ToggleLyrics),
+        ExCommand::TrackInfo => return dispatch(Action::OpenTrackInfo),
+        ExCommand::TagEdit => return dispatch(Action::OpenTagEditor),
+        ExCommand::Browse => return dispatch(Action::OpenBrowser),
+    }
+    Ok(false)
+}
+
 fn apply_eq_band_at_col(
     band: usize,
     col: u16,
@@ -1952,6 +2528,8 @@ fn main() -> Result<()> {
     ui.favorites = favorites.as_set().clone();
     ui.history = history;
     ui.eq_bands = app_config.eq_bands;
+    ui.chameleon_enabled = app_config.chameleon_theme;
+    ui.waveform_enabled = app_config.waveform_scrubber;
     ui.eq_preset_idx = EQ_PRESETS
         .iter()
         .position(|(n, _)| *n == app_config.eq_preset)
@@ -1959,7 +2537,10 @@ fn main() -> Result<()> {
     let _ = player.set_replaygain(app_config.replaygain);
     let _ = player.apply_equalizer(&app_config.eq_bands);
     if let Some(saved_theme) = Theme::load(&config::theme_path()) {
-        ui.theme = saved_theme;
+        ui.theme = saved_theme.clone();
+        ui.base_theme = saved_theme;
+    } else {
+        ui.base_theme = ui.theme.clone();
     }
     if let Some(session) = &saved_session {
         ui.visualizer_fps = session.visualizer_fps.clamp(1, 60);
@@ -1977,6 +2558,14 @@ fn main() -> Result<()> {
 
     let mut active_paths: Vec<PathBuf> = Vec::new();
     let mut pending_resume_seek: Option<f64> = None;
+    let mut bg_scan_rx: Option<(bool, std::sync::mpsc::Receiver<Result<Library>>)> = None;
+    let mut palette_cache: std::collections::HashMap<PathBuf, ((u8, u8, u8), (u8, u8, u8))> =
+        std::collections::HashMap::new();
+    let mut palette_rx: Option<(
+        PathBuf,
+        std::sync::mpsc::Receiver<Option<((u8, u8, u8), (u8, u8, u8))>>,
+    )> = None;
+    let mut waveform_loader = WaveformLoader::new(config::waveform_cache_dir());
 
     if !initial_paths.is_empty() {
         pending_resume_seek = load_paths_into_app(
@@ -1986,6 +2575,7 @@ fn main() -> Result<()> {
             &mut ui,
             &mut active_paths,
             saved_session.as_ref(),
+            &mut bg_scan_rx,
         );
     }
 
@@ -2006,16 +2596,11 @@ fn main() -> Result<()> {
                 .draw(|frame| ui::render(frame, &mut ui, &player, &library));
             ui.dirty = false;
 
-            if ui.mode == InputMode::TrackInfo
-                && ui.layout.art_rect.width > 0
+            if ui.layout.art_rect.width > 0
                 && ui.image_protocol != ui::art::ImageProtocol::HalfBlock
             {
-                let cover_matches = ui
-                    .info_track_idx
-                    .and_then(|i| library.tracks().get(i))
-                    .and_then(|t| t.cover_art_path.as_ref());
                 if let (Some(cover), Some((cached_p, png))) =
-                    (cover_matches, ui.native_art_cache.as_ref())
+                    (ui.art_cover_path.as_ref(), ui.native_art_cache.as_ref())
                 {
                     if cover == cached_p {
                         let needs_draw = ui
@@ -2101,11 +2686,22 @@ fn main() -> Result<()> {
                         &mut app_config,
                         &mut favorites,
                         &mut sleep_timer,
+                        &mut bg_scan_rx,
                     )? {
                         quit = true;
                         break;
                     }
                     sync_visualizer(&mut visualizer, &ui);
+                    if ui.chameleon_enabled {
+                        request_track_extras(
+                            &player,
+                            &library,
+                            &mut ui,
+                            &mut waveform_loader,
+                            &palette_cache,
+                            &mut palette_rx,
+                        );
+                    }
                     if mutates {
                         state_changed = true;
                     }
@@ -2127,6 +2723,8 @@ fn main() -> Result<()> {
                             | InputMode::Equalizer
                             | InputMode::AudioDevices
                             | InputMode::TagEdit
+                            | InputMode::CommandPalette
+                            | InputMode::CommandLine
                             | InputMode::Help
                     ) {
                         match mouse_event.kind {
@@ -2250,6 +2848,7 @@ fn main() -> Result<()> {
                                                                     &mut ui,
                                                                     &mut active_paths,
                                                                     None,
+                                                                    &mut bg_scan_rx,
                                                                 );
                                                             sync_visualizer(&mut visualizer, &ui);
                                                             state_changed = true;
@@ -2294,6 +2893,33 @@ fn main() -> Result<()> {
                                             ui.mode = InputMode::Normal;
                                         }
                                         ui.dirty = true;
+                                    }
+                                } else if ui.mode == InputMode::CommandLine
+                                    && rect_contains(ui.layout.overlay_list_inner, col, row)
+                                {
+                                    let idx = (row - ui.layout.overlay_list_inner.y) as usize;
+                                    if let Some(sug) = ui.cmd_suggestions.get(idx).cloned() {
+                                        ui.cmd_input = sug.command;
+                                        ui.cmd_selected = Some(idx);
+                                        if handle_action(
+                                            Action::CmdSubmit,
+                                            &mut player,
+                                            &mut library,
+                                            &mut ui,
+                                            &mut mpris,
+                                            &mut visualizer,
+                                            &mut active_paths,
+                                            &mut pending_resume_seek,
+                                            &mut app_config,
+                                            &mut favorites,
+                                            &mut sleep_timer,
+                                            &mut bg_scan_rx,
+                                        )? {
+                                            quit = true;
+                                            break;
+                                        }
+                                        sync_visualizer(&mut visualizer, &ui);
+                                        state_changed = true;
                                     }
                                 } else if ui.mode == InputMode::Playlists
                                     && rect_contains(ui.layout.overlay_list_inner, col, row)
@@ -2350,6 +2976,33 @@ fn main() -> Result<()> {
                                 if matches!(ui.mode, InputMode::Browse | InputMode::BrowseSearch) {
                                     ui.scroll_browser(-3);
                                     ui.dirty = true;
+                                } else if ui.mode == InputMode::CommandLine
+                                    && rect_contains(ui.layout.overlay_list_inner, col, row)
+                                {
+                                    let idx = (row - ui.layout.overlay_list_inner.y) as usize;
+                                    if let Some(sug) = ui.cmd_suggestions.get(idx).cloned() {
+                                        ui.cmd_input = sug.command;
+                                        ui.cmd_selected = Some(idx);
+                                        if handle_action(
+                                            Action::CmdSubmit,
+                                            &mut player,
+                                            &mut library,
+                                            &mut ui,
+                                            &mut mpris,
+                                            &mut visualizer,
+                                            &mut active_paths,
+                                            &mut pending_resume_seek,
+                                            &mut app_config,
+                                            &mut favorites,
+                                            &mut sleep_timer,
+                                            &mut bg_scan_rx,
+                                        )? {
+                                            quit = true;
+                                            break;
+                                        }
+                                        sync_visualizer(&mut visualizer, &ui);
+                                        state_changed = true;
+                                    }
                                 } else if ui.mode == InputMode::Playlists {
                                     ui.scroll_playlists(-3);
                                     ui.dirty = true;
@@ -2385,6 +3038,33 @@ fn main() -> Result<()> {
                                 if matches!(ui.mode, InputMode::Browse | InputMode::BrowseSearch) {
                                     ui.scroll_browser(3);
                                     ui.dirty = true;
+                                } else if ui.mode == InputMode::CommandLine
+                                    && rect_contains(ui.layout.overlay_list_inner, col, row)
+                                {
+                                    let idx = (row - ui.layout.overlay_list_inner.y) as usize;
+                                    if let Some(sug) = ui.cmd_suggestions.get(idx).cloned() {
+                                        ui.cmd_input = sug.command;
+                                        ui.cmd_selected = Some(idx);
+                                        if handle_action(
+                                            Action::CmdSubmit,
+                                            &mut player,
+                                            &mut library,
+                                            &mut ui,
+                                            &mut mpris,
+                                            &mut visualizer,
+                                            &mut active_paths,
+                                            &mut pending_resume_seek,
+                                            &mut app_config,
+                                            &mut favorites,
+                                            &mut sleep_timer,
+                                            &mut bg_scan_rx,
+                                        )? {
+                                            quit = true;
+                                            break;
+                                        }
+                                        sync_visualizer(&mut visualizer, &ui);
+                                        state_changed = true;
+                                    }
                                 } else if ui.mode == InputMode::Playlists {
                                     ui.scroll_playlists(3);
                                     ui.dirty = true;
@@ -2451,6 +3131,7 @@ fn main() -> Result<()> {
                                             &mut ui,
                                             &mut active_paths,
                                             &mut pending_resume_seek,
+                                            &mut bg_scan_rx,
                                         ) {
                                             quit = true;
                                             break;
@@ -2573,6 +3254,14 @@ fn main() -> Result<()> {
                         }
                         ui.ab_loop = player.ab_loop();
                         notify_and_record_current(&player, &library, &mut ui, &app_config);
+                        request_track_extras(
+                            &player,
+                            &library,
+                            &mut ui,
+                            &mut waveform_loader,
+                            &palette_cache,
+                            &mut palette_rx,
+                        );
                         ui.clear_status();
                         ui.dirty = true;
                         state_changed = true;
@@ -2585,6 +3274,14 @@ fn main() -> Result<()> {
                             ui.set_status("sleep timer paused playback");
                         } else {
                             notify_and_record_current(&player, &library, &mut ui, &app_config);
+                            request_track_extras(
+                                &player,
+                                &library,
+                                &mut ui,
+                                &mut waveform_loader,
+                                &palette_cache,
+                                &mut palette_rx,
+                            );
                             ui.clear_status();
                         }
                         ui.ab_loop = player.ab_loop();
@@ -2627,8 +3324,83 @@ fn main() -> Result<()> {
             }
         }
 
+        if let Some((path, bars)) = waveform_loader.try_recv() {
+            if player.queue().current_path() == Some(path.as_path()) {
+                ui.current_waveform = Some((path, bars));
+                ui.dirty = true;
+            }
+        }
+
+        if let Some((cover_path, rx)) = palette_rx.take() {
+            match rx.try_recv() {
+                Ok(Some((accent, secondary))) => {
+                    palette_cache.insert(cover_path, (accent, secondary));
+                    if ui.chameleon_enabled {
+                        ui.target_theme = Some(ui.base_theme.with_chameleon(accent, secondary));
+                    }
+                }
+                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    palette_rx = Some((cover_path, rx));
+                }
+            }
+        }
+
+        if let Some((started_empty, rx)) = bg_scan_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(scanned)) => {
+                    ui.scanning = false;
+                    if scanned.is_empty() {
+                        ui.set_status("no audio files found");
+                    } else {
+                        let new_count = scanned.len();
+                        library = scanned;
+                        ui.update_filter(&library);
+                        if started_empty {
+                            player.queue_mut().clear();
+                            for p in library.paths() {
+                                player.queue_mut().add(p);
+                            }
+                            player.queue_mut().select(0);
+                            ui.queue_state.select(Some(0));
+                            let _ = player.load_and_play_current();
+                            ui.set_status(format!("loaded {new_count} tracks"));
+                        } else {
+                            ui.set_status(format!("library synced · {new_count} tracks"));
+                        }
+                        state_changed = true;
+                    }
+                    ui.dirty = true;
+                }
+                Ok(Err(err)) => {
+                    ui.scanning = false;
+                    ui.set_status(format!("scan error: {err}"));
+                    ui.dirty = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    ui.scanning = false;
+                    ui.dirty = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    bg_scan_rx = Some((started_empty, rx));
+                }
+            }
+        }
+
+        if let Some(target) = ui.target_theme.clone() {
+            if ui.theme.lerp_toward(&target, 0.22) {
+                ui.dirty = true;
+            } else {
+                ui.target_theme = None;
+            }
+        }
+
         if last_tick.elapsed() >= Duration::from_millis(250) {
             last_tick = Instant::now();
+            if ui.scanning {
+                ui.spinner_frame = ui.spinner_frame.wrapping_add(1);
+                ui.dirty = true;
+            }
             if let SleepTimer::Until(deadline, _) = sleep_timer {
                 if Instant::now() >= deadline {
                     sleep_timer = SleepTimer::Off;

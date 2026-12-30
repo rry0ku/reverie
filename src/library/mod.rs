@@ -146,6 +146,50 @@ impl Library {
         Ok(Self { tracks, by_path })
     }
 
+    /// Loads matching tracks straight from the JSON cache with zero filesystem walking.
+    pub fn load_cached_for_paths(roots: &[PathBuf], cache_path: &Path) -> Self {
+        let cache = LibraryCache::load(cache_path);
+        if cache.entries.is_empty() {
+            return Self::default();
+        }
+        let canon_roots: Vec<PathBuf> = roots
+            .iter()
+            .map(|r| fs::canonicalize(r).unwrap_or_else(|_| r.clone()))
+            .collect();
+
+        let mut tracks: Vec<Track> = cache
+            .entries
+            .into_values()
+            .filter(|t| {
+                canon_roots
+                    .iter()
+                    .any(|root| t.path == *root || t.path.starts_with(root))
+                    && t.path.is_file()
+            })
+            .collect();
+        sort_tracks(&mut tracks);
+
+        let mut by_path = HashMap::with_capacity(tracks.len());
+        for (idx, track) in tracks.iter().enumerate() {
+            by_path.insert(track.path.clone(), idx);
+        }
+        Self { tracks, by_path }
+    }
+
+    /// Spawns a recursive library scan on a background thread.
+    pub fn spawn_background_scan(
+        roots: Vec<PathBuf>,
+        cache_path: PathBuf,
+        cover_dir: PathBuf,
+    ) -> std::sync::mpsc::Receiver<Result<Self>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = Self::scan_paths(&roots, &cache_path, &cover_dir);
+            let _ = tx.send(result);
+        });
+        rx
+    }
+
     pub fn tracks(&self) -> &[Track] {
         &self.tracks
     }
@@ -279,6 +323,30 @@ mod tests {
         let lib2 = Library::scan_paths(&[dir.clone()], &cache_path, &cover_dir)?;
         assert_eq!(lib2.len(), 2);
         assert_eq!(lib.paths(), lib2.paths());
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn load_cached_for_paths_filters_matching_roots() -> Result<()> {
+        let dir = unique_tmp_dir("reverie_cached_lib_test");
+        let sub_a = dir.join("a");
+        let sub_b = dir.join("b");
+        fs::create_dir_all(&sub_a)?;
+        fs::create_dir_all(&sub_b)?;
+        let f_a = sub_a.join("one.wav");
+        let f_b = sub_b.join("two.wav");
+        fs::write(&f_a, b"x")?;
+        fs::write(&f_b, b"y")?;
+
+        let cache_path = dir.join("library_index.json");
+        let cover_dir = dir.join("covers");
+        let _ = Library::scan_paths(&[dir.clone()], &cache_path, &cover_dir)?;
+
+        let only_a = Library::load_cached_for_paths(&[sub_a], &cache_path);
+        assert_eq!(only_a.len(), 1);
+        assert!(only_a.tracks()[0].path.ends_with("one.wav"));
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

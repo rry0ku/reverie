@@ -1,6 +1,6 @@
 # reverie
 
-Music for the terminal. Fast, local, Linux-only.
+Music for the terminal. Fast, local, Vim-inspired, Linux-only.
 
 ![Home Screen](screenshots/home.png)
 
@@ -15,6 +15,12 @@ Music for the terminal. Fast, local, Linux-only.
 - Favorites (`f` with subtle `♥` indicator), inline tag editor (`E` via `lofty`), and track info popup (`i`) with terminal half-block (`▀`) album art
 - Offline synced `.lrc` / embedded lyrics viewer (`L`)
 - Audio controls: mute (`m`), Play Next (`A`), clear queue (`C`), A–B loop (`b`), sleep timer (`T`), crossfade (`F`), ReplayGain (`y`), 5-band equalizer (`e`), and audio output device switcher (`D`)
+- Adaptive Cover-Art Theming ("Chameleon Mode", `M`) — smoothly tints the TUI to match the playing track's album art
+- Focus / Zen "Now Playing" View (`z`) — big crisp native cover art, synced lyrics, and soft visualizer
+- Real 120-bar Waveform Scrubber (`w`) — cached amplitude envelope via `ffmpeg`, clickable and draggable
+- Vim `:` floating top-center command bar (`noice.nvim` style) — Ex commands with live ghost-completion, dropdown wildmenu, `Tab` completion, and `↑`/`↓` history (all existing keys preserved)
+- Command Palette (`Ctrl+P`) — fuzzy-search every action, theme, EQ preset, and playlist
+- Zero-Latency Startup + Background Scanning — opens instantly from cache with a quiet border spinner
 - Toggleable PipeWire / PulseAudio FFT visualizer (`30` / `45` / `60` FPS, zero CPU when toggled off)
 - 24 customizable themes with live preview, per-slot hue/lightness sliders, and `#RRGGBB` hex editor
 - Saved playlists with M3U / M3U8 import (`i`) & export (`e`), synced with MPRIS2
@@ -79,6 +85,9 @@ reverie ~/Music
 | `PageUp` / `PageDown` | Scroll by 10 items |
 | `Q` / `Tab` | Toggle queue drawer (collapsed by default) |
 | `v` / `V` | Toggle FFT visualizer / cycle FPS (`30` / `45` / `60`, default `60`) |
+| `z` / `M` / `w` | Toggle Zen view / Chameleon cover-art theme / waveform scrubber |
+| `:` | Open floating Vim command bar (`Tab` complete, `↑`/`↓` history) |
+| `Ctrl+P` | Open Command Palette (fuzzy-search commands, themes, EQ, playlists) |
 | `Enter` | Play selected track |
 | `Space` | Play / pause |
 | `x` | Stop playback |
@@ -106,6 +115,17 @@ reverie ~/Music
 | `H` | Return to the *reverie* home screen |
 | `?` | Toggle help overlay |
 | `q` / `Ctrl+C` | Quit |
+
+## Vim `:` Commands
+
+Press `:` to open the floating top-center Vim command bar (all regular single-key shortcuts continue to work). Supports live ghost-completion, Neovim-style wildmenu (`Tab` / `Shift+Tab`), fuzzy partial matching (e.g. `:nor` → `theme nord`), and command history (`↑` / `↓`):
+
+- **Playback:** `:play`, `:pause`, `:stop`, `:next` (`:n`), `:prev` (`:p`), `:seek +30` / `:seek 1:45`, `:vol 65`, `:rate 0.85`, `:mute`, `:ab`
+- **Queue & Modes:** `:shuffle [on|off]`, `:repeat off|one|all`, `:clear`, `:next-up`
+- **Views & Sorting:** `:all`, `:artists`, `:albums`, `:genres`, `:fav`, `:history`, `:sort artist|title|album|time|recent|file`, `:rescan`
+- **Audio & Visuals:** `:zen`, `:viz`, `:viz fps 60`, `:wave`, `:chameleon`, `:eq [preset]`, `:rg off|track|album`, `:sleep 30m|eot|off`, `:xfade 4`, `:device`
+- **Themes & Playlists:** `:theme [name]`, `:pl load|save|del <name>`, `:pl export`, `:pl import`
+- **App:** `:lyrics`, `:info`, `:tag`, `:browse`, `:home`, `:help` (`:h`), `:q` (`:quit`)
 
 ## Mouse Controls
 

@@ -417,6 +417,68 @@ impl Theme {
         self.set_slot_rgb(idx, hsl_to_rgb(h, s, next_l));
     }
 
+    /// Returns a readable dark-terminal theme tinted from cover-art `(accent, secondary)` colors.
+    pub fn with_chameleon(&self, accent: (u8, u8, u8), secondary: (u8, u8, u8)) -> Self {
+        let (ah, asat, alit) = rgb_to_hsl(accent);
+        let (sh, ssat, slit) = rgb_to_hsl(secondary);
+        let norm_accent = hsl_to_rgb(ah, asat.clamp(0.48, 0.80), alit.clamp(0.62, 0.76));
+        let norm_secondary = hsl_to_rgb(sh, ssat.clamp(0.38, 0.70), slit.clamp(0.56, 0.70));
+        let norm_tertiary = hsl_to_rgb((ah + 45.0).rem_euclid(360.0), asat.clamp(0.38, 0.65), 0.68);
+        let border = hsl_to_rgb(ah, asat.clamp(0.16, 0.30), 0.30);
+        let selected_bg = hsl_to_rgb(ah, asat.clamp(0.20, 0.36), 0.17);
+        let hover_bg = hsl_to_rgb(ah, asat.clamp(0.16, 0.30), 0.13);
+
+        Self {
+            name: self.name.clone(),
+            ink_primary: self.ink_primary,
+            ink_soft: self.ink_soft,
+            ink_muted: self.ink_muted,
+            accent: norm_accent,
+            secondary: norm_secondary,
+            tertiary: norm_tertiary,
+            border,
+            selected_bg,
+            hover_bg,
+        }
+    }
+
+    /// Smoothly steps every color slot toward `target`. Returns `true` if any channel changed.
+    pub fn lerp_toward(&mut self, target: &Theme, alpha: f32) -> bool {
+        let a = alpha.clamp(0.05, 1.0);
+        let mut changed = false;
+        let mut lerp_rgb = |cur: &mut (u8, u8, u8), dst: (u8, u8, u8)| {
+            let mut step = |c: &mut u8, d: u8| {
+                if *c == d {
+                    return;
+                }
+                let diff = d as f32 - *c as f32;
+                let stepped = (*c as f32 + diff * a).round().clamp(0.0, 255.0) as u8;
+                let next = if diff.abs() <= 1.2 || stepped == *c {
+                    d
+                } else {
+                    stepped
+                };
+                if next != *c {
+                    *c = next;
+                    changed = true;
+                }
+            };
+            step(&mut cur.0, dst.0);
+            step(&mut cur.1, dst.1);
+            step(&mut cur.2, dst.2);
+        };
+        lerp_rgb(&mut self.ink_primary, target.ink_primary);
+        lerp_rgb(&mut self.ink_soft, target.ink_soft);
+        lerp_rgb(&mut self.ink_muted, target.ink_muted);
+        lerp_rgb(&mut self.accent, target.accent);
+        lerp_rgb(&mut self.secondary, target.secondary);
+        lerp_rgb(&mut self.tertiary, target.tertiary);
+        lerp_rgb(&mut self.border, target.border);
+        lerp_rgb(&mut self.selected_bg, target.selected_bg);
+        lerp_rgb(&mut self.hover_bg, target.hover_bg);
+        changed
+    }
+
     pub fn load(path: &Path) -> Option<Self> {
         let raw = fs::read_to_string(path).ok()?;
         serde_json::from_str(&raw).ok()
@@ -548,5 +610,22 @@ mod tests {
             let _ = fs::remove_dir_all(dir);
         }
         Ok(())
+    }
+
+    #[test]
+    fn chameleon_keeps_readable_contrast_and_lerp_converges() {
+        let base = Theme::default();
+        let target = base.with_chameleon((10, 10, 10), (250, 0, 0));
+        let (_, _, alit) = rgb_to_hsl(target.accent);
+        assert!(alit >= 0.60 && alit <= 0.78);
+
+        let mut cur = base.clone();
+        for _ in 0..80 {
+            if !cur.lerp_toward(&target, 0.22) {
+                break;
+            }
+        }
+        assert_eq!(cur.accent, target.accent);
+        assert!(!cur.lerp_toward(&target, 0.22));
     }
 }

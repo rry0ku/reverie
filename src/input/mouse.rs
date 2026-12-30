@@ -94,6 +94,8 @@ impl MouseState {
                         | InputMode::Equalizer
                         | InputMode::AudioDevices
                         | InputMode::TagEdit
+                        | InputMode::CommandPalette
+                        | InputMode::CommandLine
                 ) {
                     self.drag = DragState::None;
                     return MouseAction::DismissOverlay;
@@ -214,6 +216,8 @@ impl MouseState {
                         | InputMode::Equalizer
                         | InputMode::AudioDevices
                         | InputMode::TagEdit
+                        | InputMode::CommandPalette
+                        | InputMode::CommandLine
                 ) {
                     None
                 } else {
