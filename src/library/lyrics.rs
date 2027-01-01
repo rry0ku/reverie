@@ -165,16 +165,25 @@ pub fn parse_lrc(raw: &str, source: &str) -> Lyrics {
                 times.push(t);
                 rest = after_open[close_idx + 1..].trim();
             } else {
-                if let Some((tag, val)) = inside.split_once(':') {
-                    if tag.trim().eq_ignore_ascii_case("offset") {
-                        if let Ok(ms) = val.trim().parse::<f64>() {
-                            if ms.is_finite() {
-                                offset_ms = ms;
+                let is_metadata_tag = times.is_empty()
+                    && inside.split_once(':').is_some_and(|(tag, val)| {
+                        let key = tag.trim().to_ascii_lowercase();
+                        if key == "offset" {
+                            if let Ok(ms) = val.trim().parse::<f64>() {
+                                if ms.is_finite() {
+                                    offset_ms = ms;
+                                }
                             }
+                            return true;
                         }
-                    }
+                        matches!(
+                            key.as_str(),
+                            "ar" | "ti" | "al" | "by" | "length" | "re" | "ve" | "au" | "la"
+                        )
+                    });
+                if is_metadata_tag {
+                    rest = "";
                 }
-                rest = "";
                 break;
             }
         }
@@ -269,6 +278,10 @@ pub fn parse_ttml(xml: &str, source: &str) -> Option<Lyrics> {
         };
         let attrs = &after_p[..gt_idx];
         let content_start = &after_p[gt_idx + 1..];
+        if attrs.trim_end().ends_with('/') {
+            cursor = content_start;
+            continue;
+        }
         let Some(end_p_idx) = content_start.find("</p>") else {
             break;
         };
@@ -1231,6 +1244,34 @@ mod tests {
             assert_eq!(l.lines[0].text, "First");
             assert_eq!(l.lines[1].time_secs, Some(1.5));
             assert_eq!(l.lines[1].text, "Second");
+        }
+    }
+
+    #[test]
+    fn parse_lrc_preserves_bracketed_section_labels_and_strips_metadata() {
+        let raw = "[ar:Artist Name]\n[ti:Song Title]\n[Chorus]\n[00:01.00][Intro] Hello\n";
+        let lyrics = parse_lrc(raw, "test");
+        assert!(lyrics.synced);
+        assert_eq!(lyrics.lines.len(), 1);
+        assert_eq!(lyrics.lines[0].text, "[Intro] Hello");
+
+        let plain = parse_lrc("[ar:Artist]\n[Verse 1]\nLine one\n", "test");
+        assert!(!plain.synced);
+        assert_eq!(plain.lines.len(), 2);
+        assert_eq!(plain.lines[0].text, "[Verse 1]");
+        assert_eq!(plain.lines[1].text, "Line one");
+    }
+
+    #[test]
+    fn parse_ttml_skips_self_closing_p_tags() {
+        let xml = r#"<tt><body><p begin="00:00:01.000"/><p begin="00:00:02.000">Second line</p></body></tt>"#;
+        let parsed = parse_ttml(xml, "TTML");
+        assert!(parsed.is_some());
+        if let Some(l) = parsed {
+            assert!(l.synced);
+            assert_eq!(l.lines.len(), 1);
+            assert_eq!(l.lines[0].time_secs, Some(2.0));
+            assert_eq!(l.lines[0].text, "Second line");
         }
     }
 }

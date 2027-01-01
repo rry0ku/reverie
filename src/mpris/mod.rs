@@ -225,7 +225,7 @@ fn from_loop_status(status: LoopStatus) -> RepeatMode {
 }
 
 fn make_track_id(id: &str) -> TrackId {
-    TrackId::try_from(id).unwrap_or_else(|_| TrackId::NO_TRACK)
+    TrackId::try_from(id).unwrap_or(TrackId::NO_TRACK)
 }
 
 fn make_playlist_id(id: &str) -> Option<PlaylistId> {

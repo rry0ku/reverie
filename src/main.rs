@@ -77,7 +77,7 @@ impl SleepTimer {
             Self::EndOfTrack => Some("⏱ eot".to_string()),
             Self::Until(deadline, _) => {
                 let secs = deadline.saturating_duration_since(Instant::now()).as_secs();
-                let mins = (secs + 59) / 60;
+                let mins = secs.div_ceil(60);
                 Some(format!("⏱ {mins}m"))
             }
         }
@@ -468,11 +468,8 @@ fn request_track_extras(
     player: &Player,
     library: &Library,
     ui: &mut UiState,
-    palette_cache: &std::collections::HashMap<PathBuf, ((u8, u8, u8), (u8, u8, u8))>,
-    palette_rx: &mut Option<(
-        PathBuf,
-        std::sync::mpsc::Receiver<Option<((u8, u8, u8), (u8, u8, u8))>>,
-    )>,
+    palette_cache: &std::collections::HashMap<PathBuf, ui::art::RgbPalette>,
+    palette_rx: &mut Option<(PathBuf, std::sync::mpsc::Receiver<Option<ui::art::RgbPalette>>)>,
 ) {
     let Some(path) = player.queue().current_path() else {
         return;
@@ -897,7 +894,6 @@ fn handle_action(
                     ui.palette_state.select(Some(cur.saturating_sub(1)));
                 }
                 InputMode::Help => ui.help_scroll = ui.help_scroll.saturating_sub(1),
-                InputMode::Lyrics => ui.lyrics_scroll = ui.lyrics_scroll.saturating_sub(1),
                 InputMode::AudioDevices => {
                     let len = ui.audio_devices.len();
                     if len > 0 {
@@ -922,6 +918,7 @@ fn handle_action(
                 InputMode::Normal if ui.zen_mode && ui.zen_show_lyrics => {
                     ui.lyrics_scroll = ui.lyrics_scroll.saturating_sub(1);
                 }
+                InputMode::Normal if ui.zen_mode => {}
                 _ => ui.move_selection(-1, player.queue().len()),
             }
             ui.dirty = true;
@@ -943,7 +940,6 @@ fn handle_action(
                     }
                 }
                 InputMode::Help => ui.help_scroll = ui.help_scroll.saturating_add(1),
-                InputMode::Lyrics => ui.lyrics_scroll = ui.lyrics_scroll.saturating_add(1),
                 InputMode::AudioDevices => {
                     let len = ui.audio_devices.len();
                     if len > 0 {
@@ -964,6 +960,7 @@ fn handle_action(
                 InputMode::Normal if ui.zen_mode && ui.zen_show_lyrics => {
                     ui.lyrics_scroll = ui.lyrics_scroll.saturating_add(1);
                 }
+                InputMode::Normal if ui.zen_mode => {}
                 _ => ui.move_selection(1, player.queue().len()),
             }
             ui.dirty = true;
@@ -976,7 +973,7 @@ fn handle_action(
                     ui.move_theme_selection(-8);
                     preview_selected_theme(ui);
                 }
-                InputMode::Lyrics => ui.lyrics_scroll = ui.lyrics_scroll.saturating_sub(10),
+                InputMode::Help => ui.help_scroll = ui.help_scroll.saturating_sub(10),
                 InputMode::AudioDevices => {
                     let cur = ui.audio_device_state.selected().unwrap_or(0);
                     ui.audio_device_state.select(Some(cur.saturating_sub(8)));
@@ -985,6 +982,10 @@ fn handle_action(
                     let cur = ui.category_state.selected().unwrap_or(0);
                     ui.category_state.select(Some(cur.saturating_sub(10)));
                 }
+                InputMode::Normal if ui.zen_mode && !ui.zen_menu_open && ui.zen_show_lyrics => {
+                    ui.lyrics_scroll = ui.lyrics_scroll.saturating_sub(10);
+                }
+                InputMode::Normal if ui.zen_mode => {}
                 _ => ui.move_selection(-10, player.queue().len()),
             }
             ui.dirty = true;
@@ -997,7 +998,7 @@ fn handle_action(
                     ui.move_theme_selection(8);
                     preview_selected_theme(ui);
                 }
-                InputMode::Lyrics => ui.lyrics_scroll = ui.lyrics_scroll.saturating_add(10),
+                InputMode::Help => ui.help_scroll = ui.help_scroll.saturating_add(10),
                 InputMode::AudioDevices => {
                     let len = ui.audio_devices.len();
                     if len > 0 {
@@ -1014,6 +1015,10 @@ fn handle_action(
                             .select(Some(cur.saturating_add(10).min(len - 1)));
                     }
                 }
+                InputMode::Normal if ui.zen_mode && !ui.zen_menu_open && ui.zen_show_lyrics => {
+                    ui.lyrics_scroll = ui.lyrics_scroll.saturating_add(10);
+                }
+                InputMode::Normal if ui.zen_mode => {}
                 _ => ui.move_selection(10, player.queue().len()),
             }
             ui.dirty = true;
@@ -1026,7 +1031,7 @@ fn handle_action(
                     ui.move_theme_selection(isize::MIN / 2);
                     preview_selected_theme(ui);
                 }
-                InputMode::Lyrics => ui.lyrics_scroll = 0,
+                InputMode::Help => ui.help_scroll = 0,
                 InputMode::AudioDevices => {
                     if !ui.audio_devices.is_empty() {
                         ui.audio_device_state.select(Some(0));
@@ -1037,6 +1042,10 @@ fn handle_action(
                         ui.category_state.select(Some(0));
                     }
                 }
+                InputMode::Normal if ui.zen_mode && !ui.zen_menu_open && ui.zen_show_lyrics => {
+                    ui.lyrics_scroll = 0;
+                }
+                InputMode::Normal if ui.zen_mode => {}
                 _ => ui.jump_selection(true, player.queue().len()),
             }
             ui.dirty = true;
@@ -1049,11 +1058,7 @@ fn handle_action(
                     ui.move_theme_selection(isize::MAX / 2);
                     preview_selected_theme(ui);
                 }
-                InputMode::Lyrics => {
-                    if let Some(ref l) = ui.lyrics {
-                        ui.lyrics_scroll = l.lines.len();
-                    }
-                }
+                InputMode::Help => ui.help_scroll = 200,
                 InputMode::AudioDevices => {
                     if !ui.audio_devices.is_empty() {
                         ui.audio_device_state.select(Some(ui.audio_devices.len() - 1));
@@ -1064,6 +1069,12 @@ fn handle_action(
                         ui.category_state.select(Some(ui.categories.len() - 1));
                     }
                 }
+                InputMode::Normal if ui.zen_mode && !ui.zen_menu_open && ui.zen_show_lyrics => {
+                    if let Some(ref l) = ui.lyrics {
+                        ui.lyrics_scroll = l.lines.len();
+                    }
+                }
+                InputMode::Normal if ui.zen_mode => {}
                 _ => ui.jump_selection(false, player.queue().len()),
             }
             ui.dirty = true;
@@ -1753,6 +1764,7 @@ fn handle_action(
         }
         Action::Stop => {
             let _ = player.stop();
+            ui.ab_loop = player.ab_loop();
             ui.dirty = true;
         }
         Action::NextTrack => {
@@ -2224,7 +2236,6 @@ fn handle_action(
                 InputMode::Help
                 | InputMode::Playlists
                 | InputMode::TrackInfo
-                | InputMode::Lyrics
                 | InputMode::Equalizer
                 | InputMode::AudioDevices
                 | InputMode::TagEdit
@@ -2937,12 +2948,10 @@ fn main() -> Result<()> {
     let mut active_paths: Vec<PathBuf> = Vec::new();
     let mut pending_resume_seek: Option<f64> = None;
     let mut bg_scan_rx: Option<BgScan> = None;
-    let mut palette_cache: std::collections::HashMap<PathBuf, ((u8, u8, u8), (u8, u8, u8))> =
+    let mut palette_cache: std::collections::HashMap<PathBuf, ui::art::RgbPalette> =
         std::collections::HashMap::new();
-    let mut palette_rx: Option<(
-        PathBuf,
-        std::sync::mpsc::Receiver<Option<((u8, u8, u8), (u8, u8, u8))>>,
-    )> = None;
+    let mut palette_rx: Option<(PathBuf, std::sync::mpsc::Receiver<Option<ui::art::RgbPalette>>)> =
+        None;
     config::cleanup_legacy_caches();
     let mut lyrics_loader = LyricsLoader::new(config::lyrics_cache_dir());
 
@@ -3110,7 +3119,6 @@ fn main() -> Result<()> {
                             | InputMode::ThemeCustom
                             | InputMode::ThemeHexEdit
                             | InputMode::TrackInfo
-                            | InputMode::Lyrics
                             | InputMode::Equalizer
                             | InputMode::AudioDevices
                             | InputMode::TagEdit
@@ -3419,9 +3427,6 @@ fn main() -> Result<()> {
                                 } else if ui.mode == InputMode::Help {
                                     ui.help_scroll = ui.help_scroll.saturating_sub(3);
                                     ui.dirty = true;
-                                } else if ui.mode == InputMode::Lyrics {
-                                    ui.lyrics_scroll = ui.lyrics_scroll.saturating_sub(3);
-                                    ui.dirty = true;
                                 } else if ui.mode == InputMode::AudioDevices {
                                     let cur = ui.audio_device_state.selected().unwrap_or(0);
                                     ui.audio_device_state.select(Some(cur.saturating_sub(1)));
@@ -3473,9 +3478,6 @@ fn main() -> Result<()> {
                                     ui.dirty = true;
                                 } else if ui.mode == InputMode::Help {
                                     ui.help_scroll = ui.help_scroll.saturating_add(3);
-                                    ui.dirty = true;
-                                } else if ui.mode == InputMode::Lyrics {
-                                    ui.lyrics_scroll = ui.lyrics_scroll.saturating_add(3);
                                     ui.dirty = true;
                                 } else if ui.mode == InputMode::AudioDevices {
                                     let len = ui.audio_devices.len();
@@ -3781,6 +3783,7 @@ fn main() -> Result<()> {
                         state_changed = true;
                     }
                     PlayerEvent::QueueEnded => {
+                        ui.ab_loop = player.ab_loop();
                         ui.set_status("queue ended");
                         state_changed = true;
                     }

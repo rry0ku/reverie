@@ -255,8 +255,11 @@ fn rgb_hue_deg(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
     (h, s.clamp(0.0, 1.0), l.clamp(0.0, 1.0))
 }
 
+/// Dominant `(accent, secondary)` RGB color pair extracted from cover art.
+pub type RgbPalette = ((u8, u8, u8), (u8, u8, u8));
+
 /// Extracts dominant `(accent, secondary)` RGB colors from packed `rgb24` pixel bytes.
-pub fn extract_palette_from_rgb24(rgb: &[u8]) -> Option<((u8, u8, u8), (u8, u8, u8))> {
+pub fn extract_palette_from_rgb24(rgb: &[u8]) -> Option<RgbPalette> {
     let mut weights = [0.0f32; 12];
     let mut r_sum = [0.0f32; 12];
     let mut g_sum = [0.0f32; 12];
@@ -318,7 +321,7 @@ pub fn extract_palette_from_rgb24(rgb: &[u8]) -> Option<((u8, u8, u8), (u8, u8, 
 }
 
 /// Samples a cover image down to 24×24 via `ffmpeg` and extracts dominant `(accent, secondary)` colors.
-pub fn extract_palette_from_cover(path: &Path) -> Option<((u8, u8, u8), (u8, u8, u8))> {
+pub fn extract_palette_from_cover(path: &Path) -> Option<RgbPalette> {
     if !path.is_file() {
         return None;
     }

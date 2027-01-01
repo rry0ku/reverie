@@ -1443,6 +1443,7 @@ fn render_zen_screen(
 ) {
     state.layout.library_list_inner = Rect::default();
     state.layout.queue_list_inner = Rect::default();
+    state.layout.lyrics_pane_rect = Rect::default();
     state.zen_menu_rects.clear();
 
     let vertical = Layout::default()
@@ -1795,7 +1796,7 @@ fn render_visualizer_content(frame: &mut Frame, inner: Rect, state: &UiState) {
         return;
     }
     const BLOCKS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-    let num_bars = ((inner.width as usize) + 1) / 2;
+    let num_bars = (inner.width as usize).div_ceil(2);
     let total_rows = inner.height as usize;
     let max_levels = total_rows * 8;
     let vals = resample_bars(&state.viz_bars, num_bars);
@@ -2952,8 +2953,7 @@ fn highlight_padded_spans(
     let mut matched = vec![false; chars.len()];
     let lower_chars: Vec<char> = chars
         .iter()
-        .flat_map(|c| c.to_lowercase())
-        .take(chars.len())
+        .map(|c| c.to_lowercase().next().unwrap_or(*c))
         .collect();
     let lower_str: String = lower_chars.iter().collect();
 
@@ -4734,5 +4734,16 @@ mod tests {
         assert!(spans.iter().any(|s| s.style == hit && s.content.as_ref() == "Pink"));
         let joined: String = spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(display_width(&joined), 15);
+    }
+
+    #[test]
+    fn highlight_padded_spans_handles_multichar_lowercase() {
+        let base = Style::default().fg(Color::White);
+        let hit = Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+        let spans = highlight_padded_spans("İstanbul Night", 16, "night", base, hit);
+        assert!(spans.iter().any(|s| s.style == hit && s.content.as_ref() == "Night"));
+        let joined: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(display_width(&joined), 16);
+        assert!(joined.starts_with("İstanbul Night"));
     }
 }

@@ -243,6 +243,7 @@ impl Player {
         self.status = PlaybackStatus::Stopped;
         self.has_prefetched_next = false;
         self.position = 0.0;
+        self.clear_ab_loop();
         Ok(())
     }
 
@@ -440,7 +441,10 @@ impl Player {
                 AbLoopState::PointA(a)
             }
             AbLoopState::PointA(a) => {
-                let b = self.position.max(a + 0.5);
+                let mut b = self.position.max(a + 0.5);
+                if self.duration > 0.0 {
+                    b = b.min(self.duration).max(a);
+                }
                 self.mpv
                     .set_property("ab-loop-b", b)
                     .map_err(|err| anyhow::anyhow!("failed to set loop B: {err}"))?;
@@ -588,12 +592,10 @@ impl Player {
                             return Ok(Some(PlayerEvent::TrackAdvanced(next)));
                         }
                         self.status = PlaybackStatus::Stopped;
+                        self.clear_ab_loop();
                         return Ok(Some(PlayerEvent::QueueEnded));
                     }
-                    mpv_end_file_reason::Stop
-                    | mpv_end_file_reason::Quit
-                    | mpv_end_file_reason::Redirect
-                    | _ => continue,
+                    _ => continue,
                 },
                 Some(Ok(Event::Shutdown)) => {
                     self.status = PlaybackStatus::Stopped;

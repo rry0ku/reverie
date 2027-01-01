@@ -25,7 +25,6 @@ pub enum InputMode {
     ThemeCustom,
     ThemeHexEdit,
     TrackInfo,
-    Lyrics,
     Equalizer,
     AudioDevices,
     TagEdit,
@@ -369,18 +368,6 @@ pub fn map_key_event_with_overrides(
                 Action::CloseOverlay
             }
             KeyCode::Char('E') => Action::OpenTagEditor,
-            _ => Action::None,
-        },
-        InputMode::Lyrics => match key.code {
-            KeyCode::Esc | KeyCode::Char('L') | KeyCode::Char('q') => Action::CloseOverlay,
-            KeyCode::Char('j') | KeyCode::Down => Action::MoveDown,
-            KeyCode::Char('k') | KeyCode::Up => Action::MoveUp,
-            KeyCode::Char('o') => Action::ToggleOnlineLyrics,
-            KeyCode::Char('p') => Action::CycleLyricsProvider,
-            KeyCode::Char('r') => Action::RefetchLyrics,
-            KeyCode::Char('v') => Action::ToggleVisualizer,
-            KeyCode::PageDown => Action::PageDown,
-            KeyCode::PageUp => Action::PageUp,
             _ => Action::None,
         },
         InputMode::Equalizer => match key.code {

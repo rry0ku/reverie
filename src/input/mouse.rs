@@ -90,7 +90,6 @@ impl MouseState {
                         | InputMode::ThemeCustom
                         | InputMode::ThemeHexEdit
                         | InputMode::TrackInfo
-                        | InputMode::Lyrics
                         | InputMode::Equalizer
                         | InputMode::AudioDevices
                         | InputMode::TagEdit
@@ -213,7 +212,6 @@ impl MouseState {
                         | InputMode::ThemeCustom
                         | InputMode::ThemeHexEdit
                         | InputMode::TrackInfo
-                        | InputMode::Lyrics
                         | InputMode::Equalizer
                         | InputMode::AudioDevices
                         | InputMode::TagEdit

@@ -113,7 +113,7 @@ reverie ~/Music
 | `Backspace` | Back from artist / album / genre category |
 | `S` / `R` / `f` | Cycle sort order / rescan library / toggle favorite (`♥`) |
 | `i` / `E` | Track info (with cover art) / edit tags |
-| `L` | Toggle lyrics (inline inside Zen view; `o` online, `p` provider, `r` refetch, `v` viz) |
+| `L` | Toggle collapsible left lyrics panel (inline inside Zen; `:lyrics` or Zen menu for online/provider/refetch) |
 | `e` / `D` | 5-band equalizer / audio output switcher |
 | `T` / `F` / `y` / `N` | Cycle sleep timer / crossfade / ReplayGain / desktop notifications |
 | `/` | Fuzzy search library by artist, title, album, or filename |
